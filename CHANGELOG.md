@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 - 2026-12-24
+
+### Added
+- Linux and macOS: every system can control, and be controlled by, every other one
+- Releases for Windows, Linux (x86_64) and macOS (universal: Apple Silicon and Intel), plus the relay for all three
+- On macOS the Cmd key acts as Ctrl on the remote PC, so Cmd+C and Cmd+V work as expected
+
+### Changed
+- Compatible with 1.1: the protocol did not change
+
 ## 1.1.0 - 2026-12-24
 
 First public release.

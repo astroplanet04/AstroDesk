@@ -7,6 +7,8 @@ One TCP port is needed: **21117**.
 
 ## Linux with systemd
 
+Prebuilt relays for Windows and macOS are attached to every release as well.
+
 ```sh
 curl -fLO https://github.com/astroplanet04/AstroDesk/releases/latest/download/astro-relay-linux-x86_64
 curl -fLO https://raw.githubusercontent.com/astroplanet04/AstroDesk/main/deploy/astro-relay.service
