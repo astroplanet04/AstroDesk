@@ -14,23 +14,68 @@ pub const ON_ACCENT: Color32 = Color32::from_rgb(26, 18, 4);
 pub const OK: Color32 = Color32::from_rgb(76, 195, 138);
 pub const DANGER: Color32 = Color32::from_rgb(178, 42, 48);
 
-/// Simboli di Segoe Fluent Icons / Segoe MDL2 Assets, presenti in Windows.
+/// Simboli: Segoe Fluent Icons su Windows, il carattere di icone incluso in egui altrove.
 pub mod icon {
+    #[cfg(windows)]
     pub const SETTINGS: &str = "\u{E713}";
+    #[cfg(not(windows))]
+    pub const SETTINGS: &str = "⚙";
+    #[cfg(windows)]
     pub const COPY: &str = "\u{E8C8}";
+    #[cfg(not(windows))]
+    pub const COPY: &str = "🗐";
+    #[cfg(windows)]
     pub const REFRESH: &str = "\u{E72C}";
+    #[cfg(not(windows))]
+    pub const REFRESH: &str = "🔄";
+    #[cfg(windows)]
     pub const BACK: &str = "\u{E72B}";
+    #[cfg(not(windows))]
+    pub const BACK: &str = "⬅";
+    #[cfg(windows)]
     pub const CLOSE: &str = "\u{E711}";
+    #[cfg(not(windows))]
+    pub const CLOSE: &str = "🗙";
+    #[cfg(windows)]
     pub const FULL: &str = "\u{E740}";
+    #[cfg(not(windows))]
+    pub const FULL: &str = "⛶";
+    #[cfg(windows)]
     pub const WINDOW: &str = "\u{E73F}";
+    #[cfg(not(windows))]
+    pub const WINDOW: &str = "🗗";
+    #[cfg(windows)]
     pub const DELETE: &str = "\u{E74D}";
+    #[cfg(not(windows))]
+    pub const DELETE: &str = "🗑";
+    #[cfg(windows)]
     pub const EDIT: &str = "\u{E70F}";
+    #[cfg(not(windows))]
+    pub const EDIT: &str = "✏";
+    #[cfg(windows)]
     pub const FOLDER: &str = "\u{E8B7}";
+    #[cfg(not(windows))]
+    pub const FOLDER: &str = "📁";
+    #[cfg(windows)]
     pub const FILE: &str = "\u{E7C3}";
+    #[cfg(not(windows))]
+    pub const FILE: &str = "📄";
+    #[cfg(windows)]
     pub const DOWNLOAD: &str = "\u{E896}";
+    #[cfg(not(windows))]
+    pub const DOWNLOAD: &str = "⬇";
+    #[cfg(windows)]
     pub const UP: &str = "\u{E74A}";
+    #[cfg(not(windows))]
+    pub const UP: &str = "⬆";
+    #[cfg(windows)]
     pub const DONE: &str = "\u{E8FB}";
+    #[cfg(not(windows))]
+    pub const DONE: &str = "✔";
+    #[cfg(windows)]
     pub const MONITOR: &str = "\u{E7F4}";
+    #[cfg(not(windows))]
+    pub const MONITOR: &str = "🖥";
 }
 
 pub fn semibold(size: f32) -> FontId {
@@ -47,21 +92,43 @@ pub fn muted(text: impl Into<String>) -> RichText {
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:/Windows".into());
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     let mono = fonts.families[&FontFamily::Monospace].clone();
+    // Caratteri del sistema, se ci sono; altrimenti restano quelli inclusi in egui
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+    let win = |f: &str| format!("{windir}/Fonts/{f}");
     let sets = [
-        (FontFamily::Proportional, vec!["segoeui.ttf"], &fallback),
-        (FontFamily::Name("semibold".into()), vec!["seguisb.ttf", "segoeuib.ttf"], &fallback),
-        (FontFamily::Name("icons".into()), vec!["SegoeIcons.ttf", "segmdl2.ttf"], &fallback),
-        (FontFamily::Monospace, vec!["consola.ttf"], &mono),
+        (
+            FontFamily::Proportional,
+            vec![
+                win("segoeui.ttf"),
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf".into(),
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf".into(),
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
+            ],
+            &fallback,
+        ),
+        (
+            FontFamily::Name("semibold".into()),
+            vec![
+                win("seguisb.ttf"),
+                win("segoeuib.ttf"),
+                "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf".into(),
+                "/usr/share/fonts/noto/NotoSans-SemiBold.ttf".into(),
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".into(),
+            ],
+            &fallback,
+        ),
+        (FontFamily::Name("icons".into()), vec![win("SegoeIcons.ttf"), win("segmdl2.ttf")], &fallback),
+        (FontFamily::Monospace, vec![win("consola.ttf")], &mono),
     ];
     for (family, files, rest) in sets {
         // Se il carattere manca restano quelli inclusi in egui
         let mut names = rest.clone();
         if let Some((name, data)) = files
             .iter()
-            .find_map(|f| std::fs::read(dir.join("Fonts").join(f)).ok().map(|d| (f.to_string(), d)))
+            .filter(|f| cfg!(windows) || !f.contains(&windir))
+            .find_map(|f| std::fs::read(f).ok().map(|d| (f.clone(), d)))
         {
             fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
             names.insert(0, name);

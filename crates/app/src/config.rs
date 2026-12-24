@@ -1,13 +1,8 @@
-//! Configurazione salvata in %APPDATA%\AstroDesk (o in ASTRODESK_DATA).
+//! Configurazione salvata nella cartella dati del sistema (o in ASTRODESK_DATA).
 
 use rand::{rngs::OsRng, Rng};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-};
 
 const MAX_RECENTS: usize = 12;
 
@@ -77,11 +72,31 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("ASTRODESK_DATA") {
         return dir.into();
     }
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into()).join("AstroDesk")
+    let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = var("HOME").unwrap_or_else(|| ".".into());
+    if cfg!(windows) {
+        var("APPDATA").unwrap_or_else(|| ".".into()).join("AstroDesk")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/AstroDesk")
+    } else {
+        var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("astrodesk")
+    }
+}
+
+/// Cartella personale dell'utente.
+pub fn home_dir() -> PathBuf {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| ".".into())
 }
 
 /// Cifra (o decifra) con la chiave dell'utente Windows.
+#[cfg(windows)]
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
@@ -98,6 +113,13 @@ fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
         LocalFree(out.pbData.cast());
         Some(result)
     }
+}
+
+/// Su Linux e macOS il file di configurazione è leggibile solo dal proprietario (0600),
+/// come per le chiavi SSH; il contenuto resta invariato.
+#[cfg(not(windows))]
+fn dpapi(data: &[u8], _protect: bool) -> Option<Vec<u8>> {
+    Some(data.to_vec())
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {
@@ -140,7 +162,13 @@ impl Config {
         let _ = std::fs::create_dir_all(&dir);
         // Prima un file temporaneo: un'interruzione non lascia la configurazione a metà
         let tmp = dir.join("config.json.tmp");
-        if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok() {
+        let text = serde_json::to_string_pretty(self).unwrap_or_default();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+        if written.is_ok() {
             let _ = std::fs::rename(&tmp, dir.join("config.json"));
         }
     }
@@ -159,6 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn password_fissa_cifrata_e_recuperabile() {
         let secret = dpapi("pàssword".as_bytes(), true).unwrap();
         assert!(!secret.windows(4).any(|w| w == b"word"));

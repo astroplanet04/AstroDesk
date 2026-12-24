@@ -18,11 +18,22 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-  relay-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p astro-relay -p astro-protocol --all-targets -- -D warnings
-      - run: cargo test --locked -p astro-relay -p astro-protocol
+      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxrandr-dev libxkbcommon-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libclang-dev pkg-config xvfb xauth
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Schermo virtuale X11: cattura, mouse e appunti si provano davvero
+      - run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test --locked --workspace
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Senza il permesso "Registrazione schermo" la cattura non va: niente prova completa
+      - run: cargo test --locked --workspace --lib --bins

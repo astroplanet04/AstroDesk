@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 pub mod capture;
 pub mod config;
 pub mod host;

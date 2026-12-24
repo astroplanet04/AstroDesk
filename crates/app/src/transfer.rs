@@ -151,14 +151,22 @@ pub fn create_download(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     Err(io::Error::other("troppi file con lo stesso nome"))
 }
 
+/// Punti di partenza: i dischi su Windows, la cartella personale e "/" altrove.
+#[cfg(windows)]
+fn roots() -> Vec<String> {
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).collect()
+}
+
+#[cfg(not(windows))]
+fn roots() -> Vec<String> {
+    vec![crate::config::home_dir().to_string_lossy().into_owned(), "/".into()]
+}
+
 /// Contenuto di una cartella; percorso vuoto = elenco dei dischi.
 pub fn list_dir(path: &str) -> io::Result<Vec<Entry>> {
     if path.is_empty() {
-        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
-        return Ok((0..26u8)
-            .filter(|i| mask & (1 << i) != 0)
-            .map(|i| Entry { name: format!("{}:\\", (b'A' + i) as char), dir: true, size: 0 })
-            .collect());
+        return Ok(roots().into_iter().map(|name| Entry { name, dir: true, size: 0 }).collect());
     }
     let mut list: Vec<Entry> = std::fs::read_dir(path)?
         .flatten()

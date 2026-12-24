@@ -2,7 +2,7 @@
 
 use super::theme::{self, icon, muted};
 use super::App;
-use crate::input;
+use crate::input::{self, keys};
 use crate::viewer::{Event, Session};
 use astro_protocol::{Entry, Monitor, Msg};
 use eframe::egui::{self, Color32, RichText};
@@ -42,6 +42,8 @@ pub(super) struct Remote {
     last_mouse: (u16, u16),
     buttons: [bool; 3],
     focused: bool,
+    /// tasti e modificatori premuti, quando la tastiera arriva dalla finestra
+    held: std::collections::HashSet<(u16, bool)>,
     fullscreen: bool,
     bar_visible: bool,
 }
@@ -62,6 +64,7 @@ impl Remote {
             last_mouse: (0, 0),
             buttons: [false; 3],
             focused: false,
+            held: Default::default(),
             fullscreen: false,
             bar_visible: false,
         }
@@ -291,6 +294,9 @@ impl Remote {
                 ctx.set_cursor_icon(egui::CursorIcon::None); // si vede il cursore remoto
             }
             self.forward_mouse(&ctx, rect, response.hovered());
+            if input::KEYS_FROM_WINDOW && ctx.input(|i| i.focused) {
+                self.forward_keys(&ctx);
+            }
         }
     }
 
@@ -333,6 +339,27 @@ impl Remote {
                     self.session.send(Msg::Wheel { dx: (-delta.x * k) as i32, dy: (delta.y * k) as i32 });
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Linux e macOS: i tasti arrivano come eventi della finestra.
+    fn forward_keys(&mut self, ctx: &egui::Context) {
+        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let send = |held: &mut std::collections::HashSet<(u16, bool)>, scan: keys::Scan, down: bool| {
+            // Niente pressioni doppie né rilasci di tasti mai premuti
+            if (down && held.insert(scan)) || (!down && held.remove(&scan)) {
+                self.session.send(Msg::Key { scan: scan.0, extended: scan.1, down });
+            }
+        };
+        for (scan, down) in keys::modifiers(mods) {
+            send(&mut self.held, scan, down);
+        }
+        for event in events {
+            if let egui::Event::Key { key, physical_key, pressed, .. } = event {
+                if let Some(scan) = keys::from_egui(physical_key.unwrap_or(key)) {
+                    send(&mut self.held, scan, pressed);
+                }
             }
         }
     }
@@ -396,17 +423,26 @@ fn bar_frame() -> egui::Frame {
     egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(12, 7))
 }
 
+/// I percorsi sono del PC remoto: si usa il suo separatore, non quello locale.
 fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() || dir.ends_with('\\') {
+    if dir.is_empty() || dir.ends_with(['\\', '/']) {
         format!("{dir}{name}")
+    } else if dir.starts_with('/') {
+        format!("{dir}/{name}")
     } else {
         format!("{dir}\\{name}")
     }
 }
 
-/// "C:\a\b" -> "C:\a" -> "C:\" -> "" (elenco dei dischi)
+/// "C:\a\b" -> "C:\a" -> "C:\" -> "" (elenco dei dischi); "/a/b" -> "/a" -> "/" -> ""
 fn parent(path: &str) -> String {
-    std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rfind(['\\', '/']) {
+        // "C:" oppure "" restano con il separatore: "C:\", "/"
+        Some(i) if !trimmed[..i].is_empty() && !trimmed[..i].ends_with(':') => trimmed[..i].to_string(),
+        Some(i) if trimmed.len() > i + 1 => path[..=i].to_string(),
+        _ => String::new(),
+    }
 }
 
 impl App {
@@ -454,6 +490,7 @@ impl App {
         if r.focused && !focused {
             r.session.send(Msg::ReleaseAll);
             r.buttons = [false; 3];
+            r.held.clear();
         }
         r.focused = focused;
         // Aggiorna tempo, statistiche e trasferimenti anche con lo schermo remoto fermo
@@ -482,5 +519,10 @@ mod tests {
         assert_eq!(parent("C:\\a\\b"), "C:\\a");
         assert_eq!(parent("C:\\a"), "C:\\");
         assert_eq!(parent("C:\\"), "");
+        assert_eq!(join("/home", "a"), "/home/a");
+        assert_eq!(join("/", "a"), "/a");
+        assert_eq!(parent("/home/a"), "/home");
+        assert_eq!(parent("/home"), "/");
+        assert_eq!(parent("/"), "");
     }
 }

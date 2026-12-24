@@ -458,10 +458,11 @@ fn stream_screen(s: &Shared) {
             let list = list.iter().map(|a| Monitor { width: a.w as u32, height: a.h as u32 }).collect();
             s.send(&Msg::Monitors { list, current: index });
         }
-        let (w, h) = (area.w as usize, area.h as usize);
         match grabber.as_mut().and_then(|g| g.grab()) {
-            Some(now) => {
+            Some(shot) => {
                 blocked = false;
+                // La dimensione viene dalla cattura: su Mac Retina sono più pixel dell'area
+                let (w, h, now) = (shot.width, shot.height, shot.data);
                 let rects = capture::changed(&prev, now, w, h);
                 if !rects.is_empty() {
                     let tiles = capture::encode(now, w, &rects, s.quality.load(Ordering::SeqCst) as u8);
@@ -475,7 +476,14 @@ fn stream_screen(s: &Shared) {
             None => {
                 if !blocked {
                     blocked = true;
-                    s.send(&Msg::Notice("Schermo protetto (UAC o blocco): non visibile".into()));
+                    s.send(&Msg::Notice(
+                        if cfg!(target_os = "macos") {
+                            "Schermo non visibile: concedi a AstroDesk il permesso Registrazione schermo"
+                        } else {
+                            "Schermo protetto (UAC o blocco): non visibile"
+                        }
+                        .into(),
+                    ));
                 }
                 grabber = None;
                 thread::sleep(Duration::from_millis(500));

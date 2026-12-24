@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AstroDesk
+Comment=Remote desktop
+Exec=astrodesk
+Icon=astrodesk
+Categories=Network;RemoteAccess;
+Terminal=false

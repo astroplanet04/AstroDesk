@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 astro-protocol = { path = "../protocol" }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
@@ -17,7 +17,7 @@ jpeg-encoder = "0.6"
 zune-jpeg = "0.4"
 arboard = { version = "3", default-features = false }
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
     "Win32_Foundation",
@@ -31,6 +31,13 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(not(windows))'.dependencies]
+xcap = "0.11"
+enigo = "0.6"
+
+[target.'cfg(not(windows))'.dev-dependencies]
+enigo = "0.6"
 
 [build-dependencies]
 winresource = "0.1"

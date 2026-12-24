@@ -1,4 +1,4 @@
-//! Iniezione di mouse/tastiera (lato host) e hook tastiera (lato viewer).
+//! Windows: iniezione con SendInput e hook della tastiera (cattura anche Win e Alt+Tab).
 
 use crate::capture::Area;
 use std::collections::HashSet;
@@ -121,8 +121,7 @@ impl Drop for Injector {
 
 // ---- Hook tastiera: cattura anche Win, Alt+Tab ecc. mentre si controlla ----
 
-/// Attivo solo quando la finestra della sessione ha il focus.
-pub static CAPTURE: AtomicBool = AtomicBool::new(false);
+use super::CAPTURE;
 static SINK: Mutex<Option<Sender<(u16, bool, bool)>>> = Mutex::new(None);
 
 unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

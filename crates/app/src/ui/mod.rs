@@ -138,8 +138,7 @@ impl App {
 }
 
 pub fn downloads() -> std::path::PathBuf {
-    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default();
-    home.join("Downloads").join("AstroDesk")
+    crate::config::home_dir().join("Downloads").join("AstroDesk")
 }
 
 impl eframe::App for App {

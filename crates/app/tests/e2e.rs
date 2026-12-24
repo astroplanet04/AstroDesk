@@ -1,6 +1,5 @@
 //! Prova completa: relay + host + viewer veri, sullo schermo di questo PC.
 //! Mouse e appunti si provano solo in CI, per non disturbare chi sta usando il PC.
-#![cfg(windows)]
 
 use astro_protocol::Msg;
 use astrodesk::config::Config;
@@ -11,9 +10,6 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
-use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
@@ -93,12 +89,30 @@ fn start() -> (Arc<Host>, String, String, std::path::PathBuf) {
     (host, relay_addr, direct_addr, dir)
 }
 
+#[cfg(windows)]
+fn f24() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
+    unsafe { GetAsyncKeyState(VK_F24 as i32) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(windows)]
+fn cursor() -> (i32, i32) {
+    let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+#[cfg(not(windows))]
+fn cursor() -> (i32, i32) {
+    use enigo::Mouse;
+    enigo::Enigo::new(&enigo::Settings::default()).unwrap().location().unwrap()
+}
+
 fn mouse_and_clipboard(s: &Session, w: i32, h: i32) {
     s.send(Msg::MouseMove { x: 32768, y: 32768 });
     wait("mouse al centro", || {
-        let mut p = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut p) };
-        ((p.x - w / 2).abs() <= 2 && (p.y - h / 2).abs() <= 2).then_some(())
+        let (x, y) = cursor();
+        ((x - w / 2).abs() <= 2 && (y - h / 2).abs() <= 2).then_some(())
     });
     let mut clip = arboard::Clipboard::new().unwrap();
     s.send(Msg::Clipboard("appunti àè€".into()));
@@ -124,12 +138,13 @@ fn sessione_tramite_relay_e_diretta() {
     // Un secondo viewer viene rifiutato
     assert!(failure(connect(&direct, &password, &relay)).contains("già in una sessione"));
 
-    // F24 non fa niente nei programmi, ma Windows ne registra lo stato
-    let f24 = || unsafe { GetAsyncKeyState(VK_F24 as i32) as u16 & 0x8000 != 0 };
-    s.send(Msg::Key { scan: 0x76, extended: false, down: true });
-    wait("tasto premuto", || f24().then_some(()));
-    s.send(Msg::ReleaseAll);
-    wait("tasto rilasciato", || (!f24()).then_some(()));
+    #[cfg(windows)]
+    {
+        s.send(Msg::Key { scan: 0x76, extended: false, down: true });
+        wait("tasto premuto", || f24().then_some(()));
+        s.send(Msg::ReleaseAll);
+        wait("tasto rilasciato", || (!f24()).then_some(()));
+    }
 
     if std::env::var_os("CI").is_some() {
         mouse_and_clipboard(&s, w as i32, h as i32);
@@ -157,15 +172,15 @@ fn sessione_tramite_relay_e_diretta() {
     );
     s.send(Msg::ListDir(String::new()));
     let disks = event(&s, "dischi", |e| if let Event::Dir(_, l) = e { Some(l.unwrap()) } else { None });
-    assert!(disks.iter().any(|d| d.name == "C:\\"));
+    assert!(disks.iter().any(|d| d.name == if cfg!(windows) { "C:\\" } else { "/" }));
     for (name, content) in [("prova.bin", data.as_slice()), ("vuoto.txt", b"")] {
-        s.send(Msg::GetFile(format!("{folder}\\{name}")));
+        s.send(Msg::GetFile(source.join(name).to_string_lossy().into_owned()));
         let text = notice(&s);
         assert!(text.starts_with("Scaricato"), "{text}");
         assert_eq!(std::fs::read(received_dir().join(name)).unwrap(), content);
         thread::sleep(Duration::from_millis(50));
     }
-    s.send(Msg::GetFile(format!("{folder}\\non-esiste")));
+    s.send(Msg::GetFile(source.join("non-esiste").to_string_lossy().into_owned()));
     assert!(notice(&s).starts_with("Download fallito"));
 
     // Permessi tolti a sessione aperta: niente tasti né file
@@ -177,8 +192,10 @@ fn sessione_tramite_relay_e_diretta() {
     s.send(Msg::Key { scan: 0x76, extended: false, down: true });
     event(&s, "permessi", |e| matches!(e, Event::Permissions { input: false, files: false }).then_some(()));
     thread::sleep(Duration::from_millis(200));
+    #[cfg(windows)]
+    #[cfg(windows)]
     assert!(!f24(), "il tasto doveva essere ignorato");
-    s.send(Msg::GetFile(format!("{folder}\\prova.bin")));
+    s.send(Msg::GetFile(source.join("prova.bin").to_string_lossy().into_owned()));
     assert!(notice(&s).contains("non permette"));
     s.send(Msg::ListDir(String::new()));
     assert!(event(&s, "elenco negato", |e| if let Event::Dir(_, l) = e { Some(l.is_err()) } else { None }));

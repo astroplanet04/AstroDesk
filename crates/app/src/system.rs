@@ -1,53 +1,120 @@
-//! Piccole integrazioni con Windows: avvio automatico e istanza unica.
+//! Piccole integrazioni con il sistema: avvio automatico e istanza unica.
 
-use std::ptr::null;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+use std::fs::File;
+use std::sync::OnceLock;
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+/// False se AstroDesk è già aperto. Due copie con lo stesso ID si ruberebbero
+/// di continuo il posto sul relay. Il blocco sul file dura quanto il processo.
+pub fn single_instance() -> bool {
+    static LOCK: OnceLock<File> = OnceLock::new();
+    let dir = crate::config::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = File::options().create(true).truncate(false).write(true).open(dir.join("instance.lock"))
+    else {
+        return true;
+    };
+    if file.try_lock().is_err() {
+        bring_to_front();
+        return false;
+    }
+    let _ = LOCK.set(file);
+    true
 }
 
-/// False se AstroDesk è già aperto: in quel caso porta avanti quella finestra.
-/// Due copie con lo stesso ID si ruberebbero di continuo il posto sul relay.
-pub fn single_instance() -> bool {
-    // Il nome dipende dalla cartella dati, così profili diversi convivono
-    let dir = crate::config::data_dir().to_string_lossy().to_lowercase().replace('\\', "/");
+#[cfg(windows)]
+fn bring_to_front() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let title: Vec<u16> = "AstroDesk".encode_utf16().chain([0]).collect();
     unsafe {
-        // L'handle resta aperto fino alla fine del processo
-        let handle = CreateMutexW(null(), 0, wide(&format!("Local\\AstroDesk:{dir}")).as_ptr());
-        if handle.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
-            return true;
-        }
-        let window = FindWindowW(null(), wide("AstroDesk").as_ptr());
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
         if !window.is_null() {
             ShowWindow(window, SW_RESTORE);
             SetForegroundWindow(window);
         }
-        false
     }
 }
 
-fn reg(args: &[&str]) -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg")
-        .args(args)
-        .creation_flags(0x0800_0000) // niente finestra console
-        .output()
-        .is_ok_and(|o| o.status.success())
+#[cfg(not(windows))]
+fn bring_to_front() {}
+
+#[cfg(windows)]
+mod autorun {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    fn reg(args: &[&str]) -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("reg")
+            .args(args)
+            .creation_flags(0x0800_0000) // niente finestra console
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    pub fn get() -> bool {
+        reg(&["query", RUN_KEY, "/v", "AstroDesk"])
+    }
+
+    pub fn set(on: bool, exe: &str) -> bool {
+        if on {
+            reg(&["add", RUN_KEY, "/v", "AstroDesk", "/d", &format!("\"{exe}\""), "/f"])
+        } else {
+            reg(&["delete", RUN_KEY, "/v", "AstroDesk", "/f"])
+        }
+    }
+}
+
+/// Linux: file .desktop in ~/.config/autostart. macOS: LaunchAgent dell'utente.
+#[cfg(not(windows))]
+mod autorun {
+    use std::path::PathBuf;
+
+    fn file() -> PathBuf {
+        let home = crate::config::home_dir();
+        if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents/com.astroplanet04.astrodesk.plist")
+        } else {
+            let config =
+                std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(home.join(".config"));
+            config.join("autostart/astrodesk.desktop")
+        }
+    }
+
+    pub fn get() -> bool {
+        file().exists()
+    }
+
+    pub fn set(on: bool, exe: &str) -> bool {
+        let path = file();
+        if !on {
+            return std::fs::remove_file(&path).is_ok() || !path.exists();
+        }
+        let text = if cfg!(target_os = "macos") {
+            let exe = exe.replace('&', "&amp;").replace('<', "&lt;");
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                 \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n\
+                 <key>Label</key><string>com.astroplanet04.astrodesk</string>\n\
+                 <key>ProgramArguments</key><array><string>{exe}</string></array>\n\
+                 <key>RunAtLoad</key><true/>\n</dict></plist>\n"
+            )
+        } else {
+            let exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("[Desktop Entry]\nType=Application\nName=AstroDesk\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+        };
+        path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+            && std::fs::write(&path, text).is_ok()
+    }
 }
 
 pub fn autostart() -> bool {
-    reg(&["query", RUN_KEY, "/v", "AstroDesk"])
+    autorun::get()
 }
 
 pub fn set_autostart(on: bool) -> bool {
-    if !on {
-        return reg(&["delete", RUN_KEY, "/v", "AstroDesk", "/f"]);
+    match std::env::current_exe() {
+        Ok(exe) => autorun::set(on, &exe.to_string_lossy()),
+        Err(_) => !on && autorun::set(false, ""),
     }
-    let Ok(exe) = std::env::current_exe() else { return false };
-    reg(&["add", RUN_KEY, "/v", "AstroDesk", "/d", &format!("\"{}\"", exe.display()), "/f"])
 }
