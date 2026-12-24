@@ -1,0 +1,12 @@
+[package]
+name = "astro-relay"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+astro-protocol = { path = "../protocol" }
+sha2 = "0.10"
+rand = "0.8"

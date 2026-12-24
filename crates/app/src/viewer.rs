@@ -1,0 +1,279 @@
+//! Lato di chi controlla: connessione, ricezione video, invio comandi e file.
+
+use crate::host::{dial, with_port};
+use crate::transfer::{send_file, Receiver};
+use astro_protocol::*;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct Patch {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub rgb: Vec<u8>,
+}
+
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub patches: Vec<Patch>,
+}
+
+pub enum Event {
+    Frame(Frame),
+    Monitors(Vec<Monitor>, usize),
+    Notice(String),
+    Permissions { input: bool, files: bool },
+    Dir(String, Result<Vec<Entry>, String>),
+    Closed(String),
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Stats {
+    pub fps: u32,
+    pub kbit: u64,
+    pub ping_ms: u64,
+}
+
+pub struct Session {
+    writer: Arc<Mutex<SecureWriter>>,
+    queue: Sender<Msg>,
+    pub events: Arc<Mutex<Vec<Event>>>,
+    alive: Arc<AtomicBool>,
+    uploads: Sender<PathBuf>,
+    /// stato dell'ultimo trasferimento
+    pub progress: Arc<Mutex<String>>,
+    pub stats: Arc<Mutex<Stats>>,
+}
+
+/// Un ID è composto da 9 cifre (spazi ammessi); il resto è un indirizzo IP o un nome.
+pub fn parse_id(target: &str) -> Option<String> {
+    let digits: String = target.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    (digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+fn open(target: &str, password: &str, relay: &str) -> io::Result<(SecureWriter, SecureReader)> {
+    let stream = match parse_id(target) {
+        Some(id) => {
+            if relay.trim().is_empty() {
+                return Err(io::Error::other("Per usare l'ID configura prima il relay"));
+            }
+            let mut s = dial(&with_port(relay, RELAY_PORT))?;
+            s.set_read_timeout(Some(Duration::from_secs(15)))?;
+            write_line(&mut s, &format!("CONNECT {id}"))?;
+            let reply = read_line(&mut s)?;
+            if reply != "OK" {
+                return Err(io::Error::other(reply.trim_start_matches("ERR ").to_string()));
+            }
+            s
+        }
+        None => dial(&with_port(target, DIRECT_PORT))?,
+    };
+    handshake_viewer(stream, password.trim())
+}
+
+fn decode(tile: &Tile, width: usize, height: usize) -> Option<Patch> {
+    let (x, y, w, h) = (tile.x as usize, tile.y as usize, tile.w as usize, tile.h as usize);
+    // Il pezzo deve stare dentro lo schermo dichiarato
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || x + w > width || y + h > height {
+        return None;
+    }
+    let mut d = zune_jpeg::JpegDecoder::new(&tile.jpeg);
+    d.decode_headers().ok()?;
+    if d.dimensions()? != (w, h) {
+        return None;
+    }
+    let rgb = d.decode().ok()?;
+    (rgb.len() == w * h * 3).then_some(Patch { x, y, w, h, rgb })
+}
+
+impl Session {
+    pub fn connect(
+        target: &str,
+        password: &str,
+        relay: &str,
+        download_dir: PathBuf,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let (writer, mut reader) = open(target, password, relay)?;
+        let writer = Arc::new(Mutex::new(writer));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let clipboard = Arc::new(Mutex::new(String::new()));
+        let progress = Arc::new(Mutex::new(String::new()));
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let started = Instant::now();
+        let (queue, rx) = channel::<Msg>();
+
+        // Invio: coda separata così l'interfaccia non si blocca mai
+        let w = writer.clone();
+        thread::spawn(move || {
+            let mut last_ping = Instant::now() - Duration::from_secs(5);
+            loop {
+                if last_ping.elapsed() >= Duration::from_secs(2) {
+                    last_ping = Instant::now();
+                    let ping = Msg::Ping(started.elapsed().as_millis() as u64 + 1);
+                    if w.lock().unwrap().send(&ping).is_err() {
+                        break;
+                    }
+                }
+                let msg = match rx.recv_timeout(Duration::from_secs(2).saturating_sub(last_ping.elapsed())) {
+                    Ok(m) => m,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if w.lock().unwrap().send(&msg).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Ricezione e decodifica
+        let (ev, al, cl) = (events.clone(), alive.clone(), clipboard.clone());
+        let (pr, st) = (progress.clone(), stats.clone());
+        thread::spawn(move || {
+            let mut files = Receiver::new(download_dir);
+            let (mut window, mut frames, mut bytes) = (Instant::now(), 0u32, 0u64);
+            let reason = loop {
+                let msg = match reader.recv() {
+                    Ok(m) => m,
+                    Err(_) => break "Connessione chiusa".to_string(),
+                };
+                let secs = window.elapsed().as_secs_f64();
+                if secs >= 1.0 {
+                    let mut s = st.lock().unwrap();
+                    s.fps = (frames as f64 / secs).round() as u32;
+                    s.kbit = ((reader.bytes - bytes) as f64 * 8.0 / 1000.0 / secs) as u64;
+                    (window, frames, bytes) = (Instant::now(), 0, reader.bytes);
+                }
+                let event = match msg {
+                    Msg::Frame { width, height, tiles } => {
+                        frames += 1;
+                        let (width, height) = (width as usize, height as usize);
+                        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                            break "Dati video non validi".to_string();
+                        }
+                        let patches = tiles.iter().filter_map(|t| decode(t, width, height)).collect();
+                        Event::Frame(Frame { width, height, patches })
+                    }
+                    Msg::Monitors { list, current } => Event::Monitors(list, current),
+                    Msg::Notice(t) => Event::Notice(t),
+                    Msg::Permissions { input, files, .. } => Event::Permissions { input, files },
+                    Msg::Dir { path, entries } => Event::Dir(path, entries),
+                    Msg::Pong(sent) => {
+                        let now = started.elapsed().as_millis() as u64 + 1;
+                        st.lock().unwrap().ping_ms = now.saturating_sub(sent);
+                        continue;
+                    }
+                    Msg::FileStart { name, size } => match files.start(&name, size) {
+                        Ok(()) => continue,
+                        Err(e) => Event::Notice(format!("Impossibile salvare il file: {e}")),
+                    },
+                    Msg::FileChunk(data) => match files.chunk(&data) {
+                        Ok(Some((name, pct))) => {
+                            *pr.lock().unwrap() = format!("Download {name}: {pct}%");
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(e) => Event::Notice(format!("Download fallito: {e}")),
+                    },
+                    Msg::FileEnd => match files.end() {
+                        Some(path) => Event::Notice(format!("Scaricato in {}", path.display())),
+                        None => continue,
+                    },
+                    Msg::Clipboard(t) => {
+                        *cl.lock().unwrap() = t.clone();
+                        if let Ok(mut c) = arboard::Clipboard::new() {
+                            let _ = c.set_text(t);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                ev.lock().unwrap().push(event);
+                wake();
+            };
+            al.store(false, Ordering::SeqCst);
+            ev.lock().unwrap().push(Event::Closed(reason));
+            wake();
+        });
+
+        // Appunti locali -> remoto
+        let (al, cl, q) = (alive.clone(), clipboard.clone(), queue.clone());
+        thread::spawn(move || {
+            let Ok(mut clip) = arboard::Clipboard::new() else { return };
+            let mut last = clip.get_text().unwrap_or_default();
+            while al.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(500));
+                let Ok(text) = clip.get_text() else { continue };
+                if text == last {
+                    continue;
+                }
+                last = text.clone();
+                let received = cl.lock().unwrap().clone();
+                if text != received && text.len() <= 1_000_000 {
+                    let _ = q.send(Msg::Clipboard(text));
+                }
+            }
+        });
+
+        // Invio dei file, uno dopo l'altro
+        let (uploads, paths) = channel::<PathBuf>();
+        let (w, al, pr) = (writer.clone(), alive.clone(), progress.clone());
+        thread::spawn(move || {
+            for path in paths {
+                let result = send_file(&w, &path, &al, |name, pct| {
+                    *pr.lock().unwrap() = format!("Invio {name}: {pct}%");
+                });
+                *pr.lock().unwrap() = match result {
+                    Ok(name) => format!("Inviato: {name}"),
+                    Err(e) => format!("Invio fallito: {e}"),
+                };
+            }
+        });
+
+        Ok(Self { writer, queue, events, alive, uploads, progress, stats })
+    }
+
+    pub fn send(&self, msg: Msg) {
+        let _ = self.queue.send(msg);
+    }
+
+    /// Canale su cui l'hook scrive i tasti: un thread li spedisce subito.
+    pub fn key_sender(&self) -> Sender<(u16, bool, bool)> {
+        let (tx, rx) = channel();
+        let queue = self.queue.clone();
+        thread::spawn(move || {
+            for (scan, extended, down) in rx {
+                if queue.send(Msg::Key { scan, extended, down }).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+
+    /// Mette in coda un file per il PC remoto (finisce in Download\AstroDesk).
+    pub fn send_file(&self, path: PathBuf) {
+        let _ = self.uploads.send(path);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        // Chiude il socket senza aspettare chi sta scrivendo
+        if let Ok(w) = self.writer.try_lock() {
+            w.close();
+        } else {
+            let w = self.writer.clone();
+            thread::spawn(move || w.lock().unwrap().close());
+        }
+    }
+}

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/protocol", "crates/relay", "crates/app"]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+license-file = "LICENSE"
+repository = "https://github.com/astroplanet04/AstroDesk"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Dipendenze ottimizzate anche in debug, altrimenti il JPEG è lentissimo
+[profile.dev.package."*"]
+opt-level = 3

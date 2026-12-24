@@ -1,0 +1,26 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: AstroDesk version
+      description: Shown at the bottom of Impostazioni
+    validations: { required: true }
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options: [Direct (IP address), Relay (ID), Not connected]
+    validations: { required: true }
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version on both PCs
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened, and how to reproduce it
+      description: Remove IDs, passwords and IP addresses from text and screenshots
+    validations: { required: true }

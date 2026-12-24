@@ -1,0 +1,196 @@
+//! Configurazione salvata in %APPDATA%\AstroDesk (o in ASTRODESK_DATA).
+
+use rand::{rngs::OsRng, Rng};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+};
+
+const MAX_RECENTS: usize = 12;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Recent {
+    pub target: String,
+    /// nome scelto dall'utente (vuoto = mostra l'indirizzo)
+    pub name: String,
+    /// secondi dal 1970
+    pub last: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Config {
+    pub id: String,
+    pub token: String,
+    /// indirizzo del relay, es. "relay.miodominio.it" (vuoto = solo connessioni dirette)
+    pub relay: String,
+    /// password fissa per l'accesso non presidiato (vuota = disattivata).
+    /// In chiaro solo in memoria; si legge ancora dal file della versione 1.0
+    #[serde(skip_serializing)]
+    pub fixed_password: String,
+    /// la stessa password cifrata con DPAPI: la apre solo questo utente Windows
+    pub fixed_secret: String,
+    pub direct: bool,
+    pub direct_port: u16,
+    pub allow_input: bool,
+    pub allow_clipboard: bool,
+    pub allow_files: bool,
+    pub recents: Vec<Recent>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            id: new_id(),
+            token: format!("{:032x}", OsRng.gen::<u128>()),
+            relay: String::new(),
+            fixed_password: String::new(),
+            fixed_secret: String::new(),
+            direct: true,
+            direct_port: astro_protocol::DIRECT_PORT,
+            allow_input: true,
+            allow_clipboard: true,
+            allow_files: true,
+            recents: Vec::new(),
+        }
+    }
+}
+
+pub fn new_id() -> String {
+    OsRng.gen_range(100_000_000u32..1_000_000_000).to_string()
+}
+
+/// Password temporanea senza caratteri ambigui (0/o, 1/l).
+pub fn new_password() -> String {
+    const CHARS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    (0..8).map(|_| CHARS[OsRng.gen_range(0..CHARS.len())] as char).collect()
+}
+
+pub fn now() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ASTRODESK_DATA") {
+        return dir.into();
+    }
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into()).join("AstroDesk")
+}
+
+/// Cifra (o decifra) con la chiave dell'utente Windows.
+fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+        let flags = CRYPTPROTECT_UI_FORBIDDEN;
+        let ok = if protect {
+            CryptProtectData(&input, null(), null(), null(), null(), flags, &mut out)
+        } else {
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), flags, &mut out)
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Some(result)
+    }
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<u8>> = text.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
+    Some(digits?.chunks(2).map(|p| p.iter().fold(0, |n, d| n << 4 | d)).collect())
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let path = data_dir().join("config.json");
+        let mut cfg = Self::default();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            match serde_json::from_str(&text) {
+                Ok(c) => cfg = c,
+                // File rovinato: se ne tiene una copia invece di perderlo
+                Err(_) => drop(std::fs::rename(&path, path.with_extension("json.bak"))),
+            }
+        }
+        if !cfg.fixed_secret.is_empty() {
+            cfg.fixed_password = from_hex(&cfg.fixed_secret)
+                .and_then(|d| dpapi(&d, false))
+                .and_then(|d| String::from_utf8(d).ok())
+                .unwrap_or_default();
+        }
+        if cfg.id.len() != 9 || !cfg.id.bytes().all(|b| b.is_ascii_digit()) {
+            cfg.id = new_id();
+        }
+        cfg.save();
+        cfg
+    }
+
+    pub fn save(&mut self) {
+        self.fixed_secret = match self.fixed_password.as_str() {
+            "" => String::new(),
+            p => dpapi(p.as_bytes(), true)
+                .map(|d| d.iter().map(|b| format!("{b:02x}")).collect())
+                .unwrap_or_default(),
+        };
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        // Prima un file temporaneo: un'interruzione non lascia la configurazione a metà
+        let tmp = dir.join("config.json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("config.json"));
+        }
+    }
+
+    /// Mette il PC in cima ai recenti, conservando il nome già scelto.
+    pub fn remember(&mut self, target: &str) {
+        let old = self.recents.iter().position(|r| r.target == target).map(|i| self.recents.remove(i));
+        let name = old.map(|r| r.name).unwrap_or_default();
+        self.recents.insert(0, Recent { target: target.into(), name, last: now() });
+        self.recents.truncate(MAX_RECENTS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_fissa_cifrata_e_recuperabile() {
+        let secret = dpapi("pàssword".as_bytes(), true).unwrap();
+        assert!(!secret.windows(4).any(|w| w == b"word"));
+        let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(dpapi(&from_hex(&hex).unwrap(), false).unwrap(), "pàssword".as_bytes());
+        assert!(from_hex("zz").is_none());
+    }
+
+    #[test]
+    fn password_in_chiaro_mai_salvata() {
+        let c = Config { fixed_password: "segretissima".into(), ..Config::default() };
+        assert!(!serde_json::to_string(&c).unwrap().contains("segretissima"));
+        // il formato 1.0 si legge ancora
+        let old: Config =
+            serde_json::from_str(r#"{"id":"123456789","fixed_password":"vecchia-pw"}"#).unwrap();
+        assert_eq!(old.fixed_password, "vecchia-pw");
+        assert!(old.allow_input);
+    }
+
+    #[test]
+    fn recenti_senza_doppioni() {
+        let mut c = Config::default();
+        c.remember("a");
+        c.recents[0].name = "Ufficio".into();
+        for i in 0..5 {
+            c.remember(&i.to_string());
+        }
+        c.remember("a");
+        assert_eq!((c.recents[0].name.as_str(), c.recents.len()), ("Ufficio", 6));
+        for i in 0..50 {
+            c.remember(&i.to_string());
+        }
+        assert_eq!(c.recents.len(), MAX_RECENTS);
+    }
+}

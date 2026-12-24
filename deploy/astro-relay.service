@@ -1,0 +1,20 @@
+[Unit]
+Description=AstroDesk relay
+Documentation=https://github.com/astroplanet04/AstroDesk/blob/main/docs/RELAY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/astro-relay 0.0.0.0:21117 /var/lib/astro-relay/ids.txt
+StateDirectory=astro-relay
+DynamicUser=yes
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

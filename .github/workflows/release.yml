@@ -1,0 +1,53 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Exe autonomo: non serve installare il runtime Visual C++
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version in Cargo.toml
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo build --release --locked
+      - shell: bash
+        run: |
+          mkdir dist
+          cp target/release/astrodesk.exe dist/AstroDesk.exe
+          cp target/release/astro-relay.exe dist/astro-relay-windows-x86_64.exe
+          python scripts/third-party.py > dist/THIRD_PARTY_LICENSES.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist }
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --release --locked -p astro-relay --target x86_64-unknown-linux-musl
+      - run: mkdir dist && cp target/x86_64-unknown-linux-musl/release/astro-relay dist/astro-relay-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dist }
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum * > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt .)
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "AstroDesk ${GITHUB_REF_NAME#v}" --notes-file notes.md

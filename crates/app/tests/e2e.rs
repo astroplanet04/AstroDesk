@@ -1,0 +1,222 @@
+//! Prova completa: relay + host + viewer veri, sullo schermo di questo PC.
+//! Mouse e appunti si provano solo in CI, per non disturbare chi sta usando il PC.
+#![cfg(windows)]
+
+use astro_protocol::Msg;
+use astrodesk::config::Config;
+use astrodesk::host::Host;
+use astrodesk::transfer::create_download;
+use astrodesk::viewer::{Event, Session};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "tempo scaduto: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ritorna (larghezza, altezza, pixel coperti) del primo fotogramma.
+fn first_frame(s: &Session) -> (usize, usize, usize) {
+    wait("fotogramma", || {
+        s.events.lock().unwrap().drain(..).find_map(|e| match e {
+            Event::Frame(f) => {
+                let area = f.patches.iter().map(|p| p.w * p.h).sum();
+                Some((f.width, f.height, area))
+            }
+            _ => None,
+        })
+    })
+}
+
+fn connect(target: &str, password: &str, relay: &str) -> std::io::Result<Session> {
+    Session::connect(target, password, relay, received_dir(), || {})
+}
+
+/// Dove il viewer salva i file scaricati.
+fn received_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("astrodesk-ricevuti-{}", std::process::id()))
+}
+
+/// Aspetta l'evento cercato confermando i fotogrammi nel frattempo.
+fn event<T>(s: &Session, what: &str, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+    wait(what, || {
+        let list: Vec<Event> = s.events.lock().unwrap().drain(..).collect();
+        list.into_iter().find_map(|e| {
+            if matches!(e, Event::Frame(_)) {
+                s.send(Msg::FrameAck);
+            }
+            pick(e)
+        })
+    })
+}
+
+fn notice(s: &Session) -> String {
+    event(s, "avviso", |e| if let Event::Notice(t) = e { Some(t) } else { None })
+}
+
+fn failure(r: std::io::Result<Session>) -> String {
+    match r {
+        Ok(_) => panic!("doveva fallire"),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn start() -> (Arc<Host>, String, String, std::path::PathBuf) {
+    astrodesk::capture::dpi_aware();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay.local_addr().unwrap().to_string();
+    thread::spawn(move || astro_relay::serve(relay, None));
+
+    let dir = std::env::temp_dir().join(format!("astrodesk-test-{}", astrodesk::config::new_id()));
+    let config =
+        Config { relay: relay_addr.clone(), fixed_password: "password-fissa".into(), ..Config::default() };
+    let host = Host::new(config, dir.clone(), Box::new(|| {}));
+
+    let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_addr = direct.local_addr().unwrap().to_string();
+    let h = host.clone();
+    thread::spawn(move || h.serve_direct(direct));
+    let h = host.clone();
+    thread::spawn(move || h.relay_loop());
+    wait("registrazione", || (*host.relay_status.lock().unwrap() == "Online sul relay").then_some(()));
+    (host, relay_addr, direct_addr, dir)
+}
+
+fn mouse_and_clipboard(s: &Session, w: i32, h: i32) {
+    s.send(Msg::MouseMove { x: 32768, y: 32768 });
+    wait("mouse al centro", || {
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut p) };
+        ((p.x - w / 2).abs() <= 2 && (p.y - h / 2).abs() <= 2).then_some(())
+    });
+    let mut clip = arboard::Clipboard::new().unwrap();
+    s.send(Msg::Clipboard("appunti àè€".into()));
+    wait("appunti", || clip.get_text().is_ok_and(|t| t == "appunti àè€").then_some(()));
+}
+
+#[test]
+fn sessione_tramite_relay_e_diretta() {
+    let (host, relay, direct, dir) = start();
+    let id = host.config.lock().unwrap().id.clone();
+    let password = host.temp_password.lock().unwrap().clone();
+
+    assert!(failure(connect(&id, "sbagliata", &relay)).contains("Password errata"));
+    assert!(failure(connect("111111111", &password, &relay)).contains("non raggiungibile"));
+
+    // Relay + password temporanea
+    let s = connect(&id, &password, &relay).unwrap();
+    let (w, h, area) = first_frame(&s);
+    assert_eq!(area, w * h, "il primo fotogramma deve coprire tutto lo schermo");
+    println!("schermo {w}x{h}");
+    assert!(host.active_session().is_some());
+
+    // Un secondo viewer viene rifiutato
+    assert!(failure(connect(&direct, &password, &relay)).contains("già in una sessione"));
+
+    // F24 non fa niente nei programmi, ma Windows ne registra lo stato
+    let f24 = || unsafe { GetAsyncKeyState(VK_F24 as i32) as u16 & 0x8000 != 0 };
+    s.send(Msg::Key { scan: 0x76, extended: false, down: true });
+    wait("tasto premuto", || f24().then_some(()));
+    s.send(Msg::ReleaseAll);
+    wait("tasto rilasciato", || (!f24()).then_some(()));
+
+    if std::env::var_os("CI").is_some() {
+        mouse_and_clipboard(&s, w as i32, h as i32);
+    }
+    wait("latenza", || (s.stats.lock().unwrap().ping_ms < 5000).then_some(()));
+
+    // Trasferimento file (più blocchi), con nome che tenta di uscire dalla cartella
+    let source = dir.join("sorgente");
+    std::fs::create_dir_all(&source).unwrap();
+    let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(source.join("prova.bin"), &data).unwrap();
+    s.send_file(source.join("prova.bin"));
+    let text = notice(&s);
+    assert!(text.starts_with("File ricevuto"), "{text}");
+    assert_eq!(std::fs::read(dir.join("prova.bin")).unwrap(), data);
+
+    // Elenco remoto e download, anche di un file vuoto
+    let folder = source.to_string_lossy().into_owned();
+    std::fs::write(source.join("vuoto.txt"), "").unwrap();
+    s.send(Msg::ListDir(folder.clone()));
+    let list = event(&s, "elenco", |e| if let Event::Dir(_, l) = e { Some(l.unwrap()) } else { None });
+    assert_eq!(
+        list.iter().map(|e| (e.name.as_str(), e.size)).collect::<Vec<_>>(),
+        [("prova.bin", 1_000_000), ("vuoto.txt", 0)]
+    );
+    s.send(Msg::ListDir(String::new()));
+    let disks = event(&s, "dischi", |e| if let Event::Dir(_, l) = e { Some(l.unwrap()) } else { None });
+    assert!(disks.iter().any(|d| d.name == "C:\\"));
+    for (name, content) in [("prova.bin", data.as_slice()), ("vuoto.txt", b"")] {
+        s.send(Msg::GetFile(format!("{folder}\\{name}")));
+        let text = notice(&s);
+        assert!(text.starts_with("Scaricato"), "{text}");
+        assert_eq!(std::fs::read(received_dir().join(name)).unwrap(), content);
+        thread::sleep(Duration::from_millis(50));
+    }
+    s.send(Msg::GetFile(format!("{folder}\\non-esiste")));
+    assert!(notice(&s).starts_with("Download fallito"));
+
+    // Permessi tolti a sessione aperta: niente tasti né file
+    {
+        let mut c = host.config.lock().unwrap();
+        c.allow_input = false;
+        c.allow_files = false;
+    }
+    s.send(Msg::Key { scan: 0x76, extended: false, down: true });
+    event(&s, "permessi", |e| matches!(e, Event::Permissions { input: false, files: false }).then_some(()));
+    thread::sleep(Duration::from_millis(200));
+    assert!(!f24(), "il tasto doveva essere ignorato");
+    s.send(Msg::GetFile(format!("{folder}\\prova.bin")));
+    assert!(notice(&s).contains("non permette"));
+    s.send(Msg::ListDir(String::new()));
+    assert!(event(&s, "elenco negato", |e| if let Event::Dir(_, l) = e { Some(l.is_err()) } else { None }));
+
+    // Chiusura: l'host torna libero e cambia password
+    drop(s);
+    wait("fine sessione", || host.active_session().is_none().then_some(()));
+    wait("nuova password", || (*host.temp_password.lock().unwrap() != password).then_some(()));
+    assert!(failure(connect(&id, &password, &relay)).contains("Password errata"));
+
+    // Diretta + password fissa, poi disconnessione voluta dall'host
+    let s = connect(&direct, "password-fissa", "").unwrap();
+    first_frame(&s);
+    host.kick();
+    wait("chiusura", || s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Closed(_))).then_some(()));
+    wait("host libero", || host.active_session().is_none().then_some(()));
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(received_dir());
+}
+
+#[test]
+fn blocco_dopo_cinque_errori() {
+    let (_host, relay, direct, dir) = start();
+    for _ in 0..5 {
+        assert!(failure(connect(&direct, "no", &relay)).contains("Password errata"));
+    }
+    assert!(failure(connect(&direct, "password-fissa", &relay)).contains("Troppi tentativi"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn nomi_dei_file_resi_sicuri() {
+    let dir = std::env::temp_dir().join(format!("astrodesk-nomi-{}", astrodesk::config::new_id()));
+    for name in ["..\\..\\evil.exe", "../../evil.exe", "C:\\Windows\\evil.exe", "CON.txt", "..", "a:b.txt"] {
+        let (_, path) = create_download(&dir, name).unwrap();
+        assert_eq!(path.parent().unwrap(), dir, "{name}");
+    }
+    assert!(dir.join("evil (2).exe").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}

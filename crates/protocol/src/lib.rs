@@ -1,0 +1,367 @@
+//! Messaggi, canale cifrato end-to-end e piccole funzioni per il relay.
+
+use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, Key, KeyInit, Nonce};
+use hkdf::Hkdf;
+use rand::{rngs::OsRng, Rng};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+pub const RELAY_PORT: u16 = 21117;
+pub const DIRECT_PORT: u16 = 21118;
+const MAGIC: &[u8; 5] = b"ADSK2";
+const MAX_PACKET: usize = 32 * 1024 * 1024;
+/// Se non arriva niente per questo tempo la connessione è considerata morta.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Monitor {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Tile {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub jpeg: Vec<u8>,
+}
+
+/// Voce di una cartella remota.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Msg {
+    // host -> chi controlla
+    Monitors {
+        list: Vec<Monitor>,
+        current: usize,
+    },
+    Frame {
+        width: u32,
+        height: u32,
+        tiles: Vec<Tile>,
+    },
+    Notice(String),
+    /// cosa permette l'host in questa sessione
+    Permissions {
+        input: bool,
+        clipboard: bool,
+        files: bool,
+    },
+    /// risposta a ListDir
+    Dir {
+        path: String,
+        entries: Result<Vec<Entry>, String>,
+    },
+    // chi controlla -> host (coordinate 0..=65535 sul monitor scelto)
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: u8,
+        down: bool,
+        x: u16,
+        y: u16,
+    },
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        scan: u16,
+        extended: bool,
+        down: bool,
+    },
+    ReleaseAll,
+    SelectMonitor(usize),
+    Quality(u8),
+    FrameAck,
+    /// percorso vuoto = elenco dei dischi
+    ListDir(String),
+    GetFile(String),
+    // in entrambe le direzioni
+    FileStart {
+        name: String,
+        size: u64,
+    },
+    FileChunk(Vec<u8>),
+    FileEnd,
+    Clipboard(String),
+    /// il numero torna uguale nel Pong, per misurare la latenza
+    Ping(u64),
+    Pong(u64),
+}
+
+fn bad(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+pub struct SecureWriter {
+    stream: TcpStream,
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+pub struct SecureReader {
+    stream: TcpStream,
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+    /// byte ricevuti finora
+    pub bytes: u64,
+}
+
+fn nonce(counter: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[..8].copy_from_slice(&counter.to_le_bytes());
+    *Nonce::from_slice(&n)
+}
+
+impl SecureWriter {
+    pub fn send(&mut self, msg: &Msg) -> io::Result<()> {
+        let plain = bincode::serialize(msg).map_err(|_| bad("serializzazione"))?;
+        let data =
+            self.cipher.encrypt(&nonce(self.counter), plain.as_slice()).map_err(|_| bad("cifratura"))?;
+        if data.len() > MAX_PACKET {
+            return Err(bad("pacchetto troppo grande"));
+        }
+        self.counter += 1;
+        let mut out = Vec::with_capacity(data.len() + 4);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        self.stream.write_all(&out)
+    }
+
+    pub fn close(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl SecureReader {
+    pub fn recv(&mut self) -> io::Result<Msg> {
+        let mut len = [0u8; 4];
+        self.stream.read_exact(&mut len)?;
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_PACKET {
+            return Err(bad("pacchetto troppo grande"));
+        }
+        let mut data = vec![0u8; len];
+        self.stream.read_exact(&mut data)?;
+        self.bytes += len as u64 + 4;
+        let plain =
+            self.cipher.decrypt(&nonce(self.counter), data.as_slice()).map_err(|_| bad("dati alterati"))?;
+        self.counter += 1;
+        bincode::deserialize(&plain).map_err(|_| bad("messaggio non valido"))
+    }
+}
+
+/// Chiavi derivate: conferma viewer, conferma host, viewer->host, host->viewer.
+fn derive(shared: &[u8]) -> [[u8; 32]; 4] {
+    let hk = Hkdf::<Sha256>::new(Some(MAGIC), shared);
+    let labels: [&[u8]; 4] = [b"cv", b"ch", b"v2h", b"h2v"];
+    labels.map(|l| {
+        let mut k = [0u8; 32];
+        hk.expand(l, &mut k).expect("lunghezza valida");
+        k
+    })
+}
+
+/// Confronto a tempo costante.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn channel(stream: TcpStream, send: &[u8; 32], recv: &[u8; 32]) -> io::Result<(SecureWriter, SecureReader)> {
+    stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    stream.set_write_timeout(Some(IDLE_TIMEOUT))?;
+    let other = stream.try_clone()?;
+    Ok((
+        SecureWriter { stream, cipher: ChaCha20Poly1305::new(Key::from_slice(send)), counter: 0 },
+        SecureReader {
+            stream: other,
+            cipher: ChaCha20Poly1305::new(Key::from_slice(recv)),
+            counter: 0,
+            bytes: 0,
+        },
+    ))
+}
+
+/// Lato di chi controlla. La password non viaggia mai in rete (SPAKE2):
+/// nemmeno il relay può provarla offline.
+pub fn handshake_viewer(mut s: TcpStream, password: &str) -> io::Result<(SecureWriter, SecureReader)> {
+    s.set_nodelay(true)?;
+    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let mut states = Vec::new();
+    let mut hello = MAGIC.to_vec();
+    // Due tentativi paralleli: l'host accetta la password temporanea o quella fissa
+    for _ in 0..2 {
+        let (st, m) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(password.as_bytes()),
+            &Identity::new(b"viewer"),
+            &Identity::new(b"host"),
+        );
+        states.push(st);
+        hello.extend_from_slice(&m);
+    }
+    s.write_all(&hello)?;
+    let mut status = [0u8; 1];
+    s.read_exact(&mut status)?;
+    match status[0] {
+        0 => {}
+        1 => return Err(bad("Troppi tentativi errati: riprova tra un minuto")),
+        3 => return Err(bad("Versione diversa di AstroDesk: aggiorna entrambi i PC")),
+        _ => return Err(bad("Il PC remoto è già in una sessione")),
+    }
+    let mut keys = Vec::new();
+    let mut confirm = Vec::new();
+    for st in states {
+        let mut m = [0u8; 33];
+        s.read_exact(&mut m)?;
+        let shared = st.finish(&m).map_err(|_| bad("handshake non valido"))?;
+        let k = derive(&shared);
+        confirm.extend_from_slice(&k[0]);
+        keys.push(k);
+    }
+    s.write_all(&confirm)?;
+    let mut slot = [0u8; 1];
+    s.read_exact(&mut slot)?;
+    let k = keys.get(slot[0] as usize).ok_or_else(|| bad("Password errata"))?;
+    let mut proof = [0u8; 32];
+    s.read_exact(&mut proof)?;
+    if !same(&proof, &k[1]) {
+        return Err(bad("L'host non conosce la password"));
+    }
+    channel(s, &k[2], &k[3])
+}
+
+/// Risposta immediata dell'host quando non può accettare (1 = bloccato, 2 = occupato).
+pub fn refuse(mut s: TcpStream, code: u8) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut hello = [0u8; 5 + 66];
+    if s.read_exact(&mut hello).is_ok() {
+        let _ = s.write_all(&[code]);
+    }
+}
+
+/// Lato host. `passwords` sono al massimo due (temporanea e fissa).
+pub fn handshake_host(mut s: TcpStream, passwords: &[String]) -> io::Result<(SecureWriter, SecureReader)> {
+    s.set_nodelay(true)?;
+    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let mut hello = [0u8; 5 + 66];
+    s.read_exact(&mut hello)?;
+    if &hello[..5] != MAGIC {
+        // Stesso programma ma versione diversa: meglio dirlo
+        if hello.starts_with(b"ADSK") {
+            let _ = s.write_all(&[3]);
+        }
+        return Err(bad("client non riconosciuto"));
+    }
+    let mut reply = vec![0u8];
+    let mut keys = Vec::new();
+    for i in 0..2 {
+        // Slot non usato: password casuale impossibile da indovinare
+        let pw = passwords.get(i).cloned().unwrap_or_else(|| format!("{:032x}", OsRng.gen::<u128>()));
+        let (st, m) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(pw.as_bytes()),
+            &Identity::new(b"viewer"),
+            &Identity::new(b"host"),
+        );
+        let start = 5 + i * 33;
+        let shared = st.finish(&hello[start..start + 33]).map_err(|_| bad("handshake non valido"))?;
+        keys.push(derive(&shared));
+        reply.extend_from_slice(&m);
+    }
+    s.write_all(&reply)?;
+    let mut confirm = [0u8; 64];
+    s.read_exact(&mut confirm)?;
+    let found = (0..2).find(|&i| same(&confirm[i * 32..(i + 1) * 32], &keys[i][0]));
+    let Some(i) = found else {
+        let _ = s.write_all(&[0xFF]);
+        return Err(bad("password errata"));
+    };
+    let mut ok = vec![i as u8];
+    ok.extend_from_slice(&keys[i][1]);
+    s.write_all(&ok)?;
+    channel(s, &keys[i][3], &keys[i][2])
+}
+
+/// Legge una riga byte per byte: non deve consumare i dati che seguono.
+pub fn read_line(s: &mut TcpStream) -> io::Result<String> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        s.read_exact(&mut b)?;
+        if b[0] == b'\n' {
+            break;
+        }
+        if line.len() >= 160 {
+            return Err(bad("riga troppo lunga"));
+        }
+        line.push(b[0]);
+    }
+    String::from_utf8(line).map_err(|_| bad("riga non valida"))
+}
+
+pub fn write_line(s: &mut TcpStream, line: &str) -> io::Result<()> {
+    s.write_all(format!("{line}\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (a, l.accept().unwrap().0)
+    }
+
+    #[test]
+    fn canale_cifrato_nei_due_sensi() {
+        let (v, h) = pair();
+        let host = thread::spawn(move || handshake_host(h, &["temporanea".into(), "fissa".into()]).unwrap());
+        let (mut vw, mut vr) = handshake_viewer(v, "fissa").unwrap();
+        let (mut hw, mut hr) = host.join().unwrap();
+        vw.send(&Msg::Ping(7)).unwrap();
+        assert!(matches!(hr.recv().unwrap(), Msg::Ping(7)));
+        hw.send(&Msg::Notice("ciao".into())).unwrap();
+        assert!(matches!(vr.recv().unwrap(), Msg::Notice(t) if t == "ciao"));
+    }
+
+    #[test]
+    fn dati_alterati_rifiutati() {
+        let (v, h) = pair();
+        let mut raw = v.try_clone().unwrap();
+        let host = thread::spawn(move || handshake_host(h, &["pw".into()]).unwrap());
+        let _viewer = handshake_viewer(v, "pw").unwrap();
+        let (_, mut hr) = host.join().unwrap();
+        raw.write_all(&[20, 0, 0, 0]).unwrap();
+        raw.write_all(&[9; 20]).unwrap();
+        assert!(hr.recv().is_err());
+    }
+
+    #[test]
+    fn versione_diversa_segnalata() {
+        let (mut v, h) = pair();
+        thread::spawn(move || handshake_host(h, &["pw".into()]).is_err());
+        let mut hello = b"ADSK1".to_vec();
+        hello.extend([0; 66]);
+        v.write_all(&hello).unwrap();
+        let mut status = [0; 1];
+        v.read_exact(&mut status).unwrap();
+        assert_eq!(status[0], 3);
+    }
+}
