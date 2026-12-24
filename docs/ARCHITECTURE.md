@@ -43,6 +43,21 @@ altered, repeated or reordered packets are rejected.
   deletes incomplete files.
 - **Permissions:** checked on the host for each message.
 
+## Updates
+
+At start the app asks the GitHub API for the latest release, using `curl` (included in Windows 10+, macOS and Linux).
+If it is newer than the running version and the user has not hidden that exact version, a banner appears.
+
+- **Update:** downloads the asset for the current system and `SHA256SUMS.txt`, and refuses the file if the hash does
+  not match. The running program is renamed to `.old` (allowed even while it runs), the new one takes its place, and it
+  is started with `--after-update`, which waits for the old process to release the single-instance lock. The `.old`
+  file is deleted at the next start. On macOS the whole `AstroDesk.app` is replaced; on Linux the binary from the archive.
+- **No:** hides the banner until the next start.
+- **No with the box ticked:** saves the version in `hide_update` in the config. A later release does not match, so the
+  banner returns and the saved value is cleared.
+
+`ASTRODESK_UPDATE_URL` points the check at another server (used by the tests) and `ASTRODESK_NO_UPDATE` disables it.
+
 ## Source map
 
 | File | Role |
@@ -54,6 +69,7 @@ altered, repeated or reordered packets are rejected.
 | `app/src/capture.rs` | Screen capture, change detection, JPEG |
 | `app/src/input.rs` | Input injection and keyboard hook |
 | `app/src/transfer.rs` | File transfer and folder listing |
+| `app/src/update.rs` | Update check, download, verification and replacement |
 | `app/src/ui/` | Interface |
 
 ## Screenshots

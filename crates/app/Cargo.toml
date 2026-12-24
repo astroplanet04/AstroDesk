@@ -15,6 +15,7 @@ rand = "0.8"
 rayon = "1"
 jpeg-encoder = "0.6"
 zune-jpeg = "0.4"
+sha2 = "0.10"
 arboard = { version = "3", default-features = false }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
@@ -43,4 +44,5 @@ enigo = "0.6"
 winresource = "0.1"
 
 [dev-dependencies]
+sha2 = "0.10"
 astro-relay = { path = "../relay" }

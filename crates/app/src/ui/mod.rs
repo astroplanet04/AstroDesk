@@ -4,6 +4,7 @@ mod home;
 mod session;
 mod settings;
 pub mod theme;
+mod update;
 
 use crate::config::Config;
 use crate::host::Host;
@@ -38,6 +39,7 @@ pub struct App {
     autostart: bool,
     had_session: bool,
     logo: egui::TextureHandle,
+    update: update::Updater,
 }
 
 pub fn window_options() -> eframe::NativeOptions {
@@ -79,6 +81,7 @@ impl App {
             autostart: system::autostart(),
             had_session: false,
             logo,
+            update: update::Updater::start(ctx),
         }
     }
 
@@ -152,6 +155,7 @@ impl eframe::App for App {
         }
         self.had_session = controlled;
         self.controlled_banner(ctx);
+        self.update_banner(ctx);
         if self.remote.is_some() {
             self.session(ctx);
         } else if self.page == Page::Settings {

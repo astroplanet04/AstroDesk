@@ -6,6 +6,7 @@ fn main() -> eframe::Result {
     if !system::single_instance() {
         return Ok(());
     }
+    astrodesk::update::cleanup();
     capture::dpi_aware();
     eframe::run_native(
         "AstroDesk",

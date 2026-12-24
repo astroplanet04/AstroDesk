@@ -13,7 +13,15 @@ pub fn single_instance() -> bool {
     else {
         return true;
     };
-    if file.try_lock().is_err() {
+    // Dopo un aggiornamento la versione vecchia sta ancora chiudendo: si aspetta un po'
+    let patient = std::env::args().any(|a| a == crate::update::AFTER_UPDATE);
+    let mut tries = if patient { 50 } else { 0 };
+    while file.try_lock().is_err() {
+        if tries > 0 {
+            tries -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
         bring_to_front();
         return false;
     }

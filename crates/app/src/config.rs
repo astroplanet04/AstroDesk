@@ -34,6 +34,9 @@ pub struct Config {
     pub allow_clipboard: bool,
     pub allow_files: bool,
     pub recents: Vec<Recent>,
+    /// versione per cui è stato spuntato "non mostrare più": vale solo per quella,
+    /// quindi una release successiva fa ricomparire il banner
+    pub hide_update: String,
 }
 
 impl Default for Config {
@@ -50,6 +53,7 @@ impl Default for Config {
             allow_clipboard: true,
             allow_files: true,
             recents: Vec::new(),
+            hide_update: String::new(),
         }
     }
 }

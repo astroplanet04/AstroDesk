@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 - 2026-12-24
+
+### Added
+- Update banner: when a new release is out, AstroDesk asks whether to update. Accepting downloads the file for your
+  system, checks its SHA-256 against the release and restarts the new version
+- Saying no shows the banner again at the next start, unless "Spunta se non vuoi vedere più questo banner" is ticked.
+  The tick only applies to that version: the next release brings the banner back
+
 ## 1.2.0 - 2026-12-24
 
 ### Added

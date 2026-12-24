@@ -23,6 +23,7 @@ There are no accounts. The app interface is in Italian.
 - Per-PC permissions for input, clipboard and files, which also apply to a session already open
 - Recent PCs with custom names (passwords are never saved)
 - Live frame rate, bandwidth and latency
+- Built-in updates: a banner offers each new release, verified with SHA-256 before installing
 
 | Home | Settings |
 | --- | --- |

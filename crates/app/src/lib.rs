@@ -5,4 +5,5 @@ pub mod input;
 pub mod system;
 pub mod transfer;
 pub mod ui;
+pub mod update;
 pub mod viewer;
