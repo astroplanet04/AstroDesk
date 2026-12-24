@@ -12,7 +12,7 @@ jobs:
       # Exe autonomo: non serve installare il runtime Visual C++
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Tag matches the version in Cargo.toml
         shell: bash
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
@@ -23,14 +23,14 @@ jobs:
           cp target/release/astrodesk.exe dist/AstroDesk-windows-x86_64.exe
           cp target/release/astro-relay.exe dist/astro-relay-windows-x86_64.exe
           python scripts/third-party.py > dist/THIRD_PARTY_LICENSES.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: windows, path: dist }
   linux:
     # Serve PipeWire 1.0 o più recente (Ubuntu 24.04, Debian 13, Fedora 40 e successive)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxrandr-dev libxkbcommon-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libclang-dev pkg-config musl-tools
       - run: rustup target add x86_64-unknown-linux-musl
       - run: cargo build --release --locked -p astrodesk
@@ -41,13 +41,13 @@ jobs:
           cp crates/app/assets/icon.png pkg/AstroDesk/astrodesk.png
           tar -C pkg -czf dist/AstroDesk-linux-x86_64.tar.gz AstroDesk
           cp target/x86_64-unknown-linux-musl/release/astro-relay dist/astro-relay-linux-x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: linux, path: dist }
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - run: |
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -70,7 +70,7 @@ jobs:
           codesign --force --deep -s - pkg/AstroDesk.app
           codesign -s - --force dist/astro-relay-macos
           ditto -c -k --keepParent pkg/AstroDesk.app dist/AstroDesk-macos-universal.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: macos, path: dist }
   publish:
     needs: [windows, linux, macos]
@@ -78,8 +78,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with: { path: dist, merge-multiple: true }
       - name: Publish
         env:
