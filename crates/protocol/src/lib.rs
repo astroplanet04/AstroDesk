@@ -7,15 +7,53 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 pub const RELAY_PORT: u16 = 21117;
 pub const DIRECT_PORT: u16 = 21118;
-const MAGIC: &[u8; 5] = b"ADSK2";
+const MAGIC: &[u8; 5] = b"ADSK3";
 const MAX_PACKET: usize = 32 * 1024 * 1024;
 /// Se non arriva niente per questo tempo la connessione è considerata morta.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Collegamento affidabile su cui viaggia il canale cifrato: TCP, oppure QUIC diretto (p2p).
+pub trait Stream: Read + Write + Send {
+    fn try_clone_box(&self) -> io::Result<Box<dyn Stream>>;
+    /// Chiude in entrambe le direzioni; sblocca chi sta leggendo.
+    fn shutdown(&self);
+    fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()>;
+    /// Descrizione per l'interfaccia, es. "TCP" o "P2P"
+    fn kind(&self) -> &'static str {
+        "TCP"
+    }
+}
+
+impl Stream for TcpStream {
+    fn try_clone_box(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(self.try_clone()?))
+    }
+    fn shutdown(&self) {
+        let _ = TcpStream::shutdown(self, Shutdown::Both);
+    }
+    fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(read)?;
+        self.set_write_timeout(write)
+    }
+}
+
+/// Informazioni scambiate all'inizio della sessione.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Hello {
+    /// nome del computer
+    pub name: String,
+    /// "windows", "macos", "linux", "android"
+    pub os: String,
+    pub version: String,
+    /// codec video supportati in ordine di preferenza, es. ["h264", "jpeg"]
+    pub codecs: Vec<String>,
+    pub audio: bool,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Monitor {
@@ -53,6 +91,23 @@ pub enum Msg {
         tiles: Vec<Tile>,
     },
     Notice(String),
+    /// l'host aspetta che il suo utente accetti la connessione
+    Waiting,
+    /// l'utente dell'host ha accettato: la sessione parte
+    Accepted,
+    /// fotogramma H.264 (Annex B); `key` = fotogramma completo
+    Video {
+        width: u32,
+        height: u32,
+        key: bool,
+        data: Vec<u8>,
+    },
+    /// audio del PC remoto: blocco IMA ADPCM
+    Audio {
+        rate: u32,
+        channels: u8,
+        data: Vec<u8>,
+    },
     /// cosa permette l'host in questa sessione
     Permissions {
         input: bool,
@@ -88,6 +143,15 @@ pub enum Msg {
     SelectMonitor(usize),
     Quality(u8),
     FrameAck,
+    /// codec video scelto da chi guarda ("h264" o "jpeg")
+    Codec(String),
+    RequestKeyframe,
+    /// attiva o spegne l'audio del PC remoto
+    AudioEnable(bool),
+    /// Ctrl+Alt+Canc (serve il servizio di Windows)
+    SecureAttention,
+    /// scarica una cartella intera
+    GetFolder(String),
     /// percorso vuoto = elenco dei dischi
     ListDir(String),
     GetFile(String),
@@ -98,6 +162,13 @@ pub enum Msg {
     },
     FileChunk(Vec<u8>),
     FileEnd,
+    /// file dentro una cartella: `path` relativo, separato da "/"
+    FileInFolder {
+        path: String,
+        size: u64,
+    },
+    Hello(Hello),
+    Chat(String),
     Clipboard(String),
     /// il numero torna uguale nel Pong, per misurare la latenza
     Ping(u64),
@@ -109,13 +180,13 @@ fn bad(msg: &str) -> io::Error {
 }
 
 pub struct SecureWriter {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     cipher: ChaCha20Poly1305,
     counter: u64,
 }
 
 pub struct SecureReader {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     cipher: ChaCha20Poly1305,
     counter: u64,
     /// byte ricevuti finora
@@ -144,7 +215,12 @@ impl SecureWriter {
     }
 
     pub fn close(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.stream.shutdown();
+    }
+
+    /// "TCP" o "P2P"
+    pub fn kind(&self) -> &'static str {
+        self.stream.kind()
     }
 }
 
@@ -182,10 +258,9 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn channel(stream: TcpStream, send: &[u8; 32], recv: &[u8; 32]) -> io::Result<(SecureWriter, SecureReader)> {
-    stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
-    stream.set_write_timeout(Some(IDLE_TIMEOUT))?;
-    let other = stream.try_clone()?;
+fn channel(stream: Box<dyn Stream>, send: &[u8; 32], recv: &[u8; 32]) -> io::Result<(SecureWriter, SecureReader)> {
+    stream.set_timeouts(Some(IDLE_TIMEOUT), Some(IDLE_TIMEOUT))?;
+    let other = stream.try_clone_box()?;
     Ok((
         SecureWriter { stream, cipher: ChaCha20Poly1305::new(Key::from_slice(send)), counter: 0 },
         SecureReader {
@@ -199,9 +274,9 @@ fn channel(stream: TcpStream, send: &[u8; 32], recv: &[u8; 32]) -> io::Result<(S
 
 /// Lato di chi controlla. La password non viaggia mai in rete (SPAKE2):
 /// nemmeno il relay può provarla offline.
-pub fn handshake_viewer(mut s: TcpStream, password: &str) -> io::Result<(SecureWriter, SecureReader)> {
-    s.set_nodelay(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+pub fn handshake_viewer<S: Stream + 'static>(s: S, password: &str) -> io::Result<(SecureWriter, SecureReader)> {
+    let mut s: Box<dyn Stream> = Box::new(s);
+    s.set_timeouts(Some(Duration::from_secs(15)), Some(Duration::from_secs(15)))?;
     let mut states = Vec::new();
     let mut hello = MAGIC.to_vec();
     // Due tentativi paralleli: l'host accetta la password temporanea o quella fissa
@@ -246,8 +321,8 @@ pub fn handshake_viewer(mut s: TcpStream, password: &str) -> io::Result<(SecureW
 }
 
 /// Risposta immediata dell'host quando non può accettare (1 = bloccato, 2 = occupato).
-pub fn refuse(mut s: TcpStream, code: u8) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+pub fn refuse<S: Stream>(mut s: S, code: u8) {
+    let _ = s.set_timeouts(Some(Duration::from_secs(5)), Some(Duration::from_secs(5)));
     let mut hello = [0u8; 5 + 66];
     if s.read_exact(&mut hello).is_ok() {
         let _ = s.write_all(&[code]);
@@ -255,9 +330,13 @@ pub fn refuse(mut s: TcpStream, code: u8) {
 }
 
 /// Lato host. `passwords` sono al massimo due (temporanea e fissa).
-pub fn handshake_host(mut s: TcpStream, passwords: &[String]) -> io::Result<(SecureWriter, SecureReader)> {
-    s.set_nodelay(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+/// Ritorna anche l'indice della password usata (0 = temporanea, 1 = fissa).
+pub fn handshake_host<S: Stream + 'static>(
+    s: S,
+    passwords: &[String],
+) -> io::Result<(SecureWriter, SecureReader, usize)> {
+    let mut s: Box<dyn Stream> = Box::new(s);
+    s.set_timeouts(Some(Duration::from_secs(15)), Some(Duration::from_secs(15)))?;
     let mut hello = [0u8; 5 + 66];
     s.read_exact(&mut hello)?;
     if &hello[..5] != MAGIC {
@@ -293,7 +372,8 @@ pub fn handshake_host(mut s: TcpStream, passwords: &[String]) -> io::Result<(Sec
     let mut ok = vec![i as u8];
     ok.extend_from_slice(&keys[i][1]);
     s.write_all(&ok)?;
-    channel(s, &keys[i][3], &keys[i][2])
+    let (w, r) = channel(s, &keys[i][3], &keys[i][2])?;
+    Ok((w, r, i))
 }
 
 /// Legge una riga byte per byte: non deve consumare i dati che seguono.
@@ -334,7 +414,8 @@ mod tests {
         let (v, h) = pair();
         let host = thread::spawn(move || handshake_host(h, &["temporanea".into(), "fissa".into()]).unwrap());
         let (mut vw, mut vr) = handshake_viewer(v, "fissa").unwrap();
-        let (mut hw, mut hr) = host.join().unwrap();
+        let (mut hw, mut hr, slot) = host.join().unwrap();
+        assert_eq!(slot, 1);
         vw.send(&Msg::Ping(7)).unwrap();
         assert!(matches!(hr.recv().unwrap(), Msg::Ping(7)));
         hw.send(&Msg::Notice("ciao".into())).unwrap();
@@ -347,7 +428,7 @@ mod tests {
         let mut raw = v.try_clone().unwrap();
         let host = thread::spawn(move || handshake_host(h, &["pw".into()]).unwrap());
         let _viewer = handshake_viewer(v, "pw").unwrap();
-        let (_, mut hr) = host.join().unwrap();
+        let (_, mut hr, _) = host.join().unwrap();
         raw.write_all(&[20, 0, 0, 0]).unwrap();
         raw.write_all(&[9; 20]).unwrap();
         assert!(hr.recv().is_err());
@@ -357,7 +438,7 @@ mod tests {
     fn versione_diversa_segnalata() {
         let (mut v, h) = pair();
         thread::spawn(move || handshake_host(h, &["pw".into()]).is_err());
-        let mut hello = b"ADSK1".to_vec();
+        let mut hello = b"ADSK2".to_vec();
         hello.extend([0; 66]);
         v.write_all(&hello).unwrap();
         let mut status = [0; 1];

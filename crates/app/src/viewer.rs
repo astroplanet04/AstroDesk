@@ -75,6 +75,7 @@ fn open(target: &str, password: &str, relay: &str) -> io::Result<(SecureWriter, 
         }
         None => dial(&with_port(target, DIRECT_PORT))?,
     };
+    let _ = stream.set_nodelay(true);
     handshake_viewer(stream, password.trim())
 }
 

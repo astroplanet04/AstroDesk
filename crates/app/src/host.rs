@@ -235,7 +235,9 @@ impl Host {
             passwords.push(fixed);
         }
         let socket = stream.try_clone().ok()?;
-        let channel = handshake_host(stream, &passwords).ok()?;
+        let _ = stream.set_nodelay(true);
+        let (w, r, _slot) = handshake_host(stream, &passwords).ok()?;
+        let channel = (w, r);
         self.failures.lock().unwrap().0 = 0;
         let mut session = self.session.lock().unwrap();
         if session.is_some() {

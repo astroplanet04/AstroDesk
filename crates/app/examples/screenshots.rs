@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 fn fake_host(listener: TcpListener, jpeg: Vec<u8>, width: u32, height: u32) {
     let (stream, _) = listener.accept().unwrap();
-    let (mut tx, mut rx) = handshake_host(stream, &["demo".into()]).unwrap();
+    let (mut tx, mut rx, _) = handshake_host(stream, &["demo".into()]).unwrap();
     tx.send(&Msg::Monitors { list: vec![Monitor { width, height }; 2], current: 0 }).unwrap();
     tx.send(&Msg::Permissions { input: true, clipboard: true, files: true }).unwrap();
     let tiles = vec![Tile { x: 0, y: 0, w: width, h: height, jpeg }];
