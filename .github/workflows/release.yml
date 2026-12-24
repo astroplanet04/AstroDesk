@@ -26,8 +26,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: dist }
   linux:
-    # La versione più vecchia supportata: il programma gira anche sulle distribuzioni più recenti
-    runs-on: ubuntu-22.04
+    # Serve PipeWire 1.0 o più recente (Ubuntu 24.04, Debian 13, Fedora 40 e successive)
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

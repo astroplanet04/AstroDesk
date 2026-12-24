@@ -48,7 +48,7 @@ impl Grabber {
         let (width, height) = (image.width() as usize, image.height() as usize);
         self.buffer = image.into_raw();
         // xcap dà RGBA, il resto del programma lavora in BGRA
-        for px in self.buffer.chunks_exact_mut(4) {
+        for px in self.buffer.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         // La cattura non include il puntatore: lo disegniamo noi
