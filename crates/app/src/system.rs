@@ -47,6 +47,22 @@ fn bring_to_front() {
 #[cfg(not(windows))]
 fn bring_to_front() {}
 
+/// Mostra (in primo piano) o nasconde la finestra principale.
+#[cfg(windows)]
+pub fn show_window(visible: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE};
+    if visible {
+        return bring_to_front();
+    }
+    let title: Vec<u16> = "AstroDesk".encode_utf16().chain([0]).collect();
+    unsafe {
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !window.is_null() {
+            ShowWindow(window, SW_HIDE);
+        }
+    }
+}
+
 #[cfg(windows)]
 mod autorun {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";

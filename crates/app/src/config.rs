@@ -13,6 +13,16 @@ pub struct Recent {
     pub name: String,
     /// secondi dal 1970
     pub last: u64,
+    /// password salvata, cifrata come quella fissa (vuota = non salvata)
+    #[serde(default)]
+    pub secret: String,
+}
+
+impl Recent {
+    /// Password salvata in chiaro, se c'è.
+    pub fn password(&self) -> Option<String> {
+        reveal(&self.secret)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -37,6 +47,14 @@ pub struct Config {
     /// versione per cui è stato spuntato "non mostrare più": vale solo per quella,
     /// quindi una release successiva fa ricomparire il banner
     pub hide_update: String,
+    /// chiedere conferma quando qualcuno entra con la password temporanea
+    pub ask_approval: bool,
+    /// "" = lingua del sistema, "it", "en"
+    pub language: String,
+    /// chiudere la finestra la nasconde nell'area di notifica
+    pub keep_in_tray: bool,
+    /// tentare il collegamento diretto P2P (rivela l'IP pubblico all'altro PC)
+    pub p2p: bool,
 }
 
 impl Default for Config {
@@ -54,6 +72,10 @@ impl Default for Config {
             allow_files: true,
             recents: Vec::new(),
             hide_update: String::new(),
+            ask_approval: true,
+            language: String::new(),
+            keep_in_tray: true,
+            p2p: true,
         }
     }
 }
@@ -126,6 +148,22 @@ fn dpapi(data: &[u8], _protect: bool) -> Option<Vec<u8>> {
     Some(data.to_vec())
 }
 
+/// Segreto da salvare nel file (DPAPI su Windows); vuoto se il testo è vuoto.
+pub fn protect(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    dpapi(text.as_bytes(), true).map(|d| d.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default()
+}
+
+/// Contrario di `protect`.
+pub fn reveal(secret: &str) -> Option<String> {
+    if secret.is_empty() {
+        return None;
+    }
+    from_hex(secret).and_then(|d| dpapi(&d, false)).and_then(|d| String::from_utf8(d).ok())
+}
+
 fn from_hex(text: &str) -> Option<Vec<u8>> {
     let digits: Option<Vec<u8>> = text.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
     Some(digits?.chunks(2).map(|p| p.iter().fold(0, |n, d| n << 4 | d)).collect())
@@ -143,10 +181,7 @@ impl Config {
             }
         }
         if !cfg.fixed_secret.is_empty() {
-            cfg.fixed_password = from_hex(&cfg.fixed_secret)
-                .and_then(|d| dpapi(&d, false))
-                .and_then(|d| String::from_utf8(d).ok())
-                .unwrap_or_default();
+            cfg.fixed_password = reveal(&cfg.fixed_secret).unwrap_or_default();
         }
         if cfg.id.len() != 9 || !cfg.id.bytes().all(|b| b.is_ascii_digit()) {
             cfg.id = new_id();
@@ -156,12 +191,7 @@ impl Config {
     }
 
     pub fn save(&mut self) {
-        self.fixed_secret = match self.fixed_password.as_str() {
-            "" => String::new(),
-            p => dpapi(p.as_bytes(), true)
-                .map(|d| d.iter().map(|b| format!("{b:02x}")).collect())
-                .unwrap_or_default(),
-        };
+        self.fixed_secret = protect(&self.fixed_password);
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
         // Prima un file temporaneo: un'interruzione non lascia la configurazione a metà
@@ -178,10 +208,12 @@ impl Config {
     }
 
     /// Mette il PC in cima ai recenti, conservando il nome già scelto.
-    pub fn remember(&mut self, target: &str) {
+    /// `password`: Some = salvala, None = lascia com'era.
+    pub fn remember(&mut self, target: &str, password: Option<&str>) {
         let old = self.recents.iter().position(|r| r.target == target).map(|i| self.recents.remove(i));
-        let name = old.map(|r| r.name).unwrap_or_default();
-        self.recents.insert(0, Recent { target: target.into(), name, last: now() });
+        let (name, old_secret) = old.map(|r| (r.name, r.secret)).unwrap_or_default();
+        let secret = password.map(protect).unwrap_or(old_secret);
+        self.recents.insert(0, Recent { target: target.into(), name, last: now(), secret });
         self.recents.truncate(MAX_RECENTS);
     }
 }
@@ -214,15 +246,16 @@ mod tests {
     #[test]
     fn recenti_senza_doppioni() {
         let mut c = Config::default();
-        c.remember("a");
+        c.remember("a", Some("pw-salvata"));
         c.recents[0].name = "Ufficio".into();
         for i in 0..5 {
-            c.remember(&i.to_string());
+            c.remember(&i.to_string(), None);
         }
-        c.remember("a");
+        c.remember("a", None);
+        assert_eq!(c.recents[0].password().as_deref(), Some("pw-salvata"));
         assert_eq!((c.recents[0].name.as_str(), c.recents.len()), ("Ufficio", 6));
         for i in 0..50 {
-            c.remember(&i.to_string());
+            c.remember(&i.to_string(), None);
         }
         assert_eq!(c.recents.len(), MAX_RECENTS);
     }

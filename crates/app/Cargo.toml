@@ -48,6 +48,9 @@ features = [
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_Globalization",
     "Win32_Security_Authorization",
     "Win32_System_Environment",
     "Win32_System_RemoteDesktop",
@@ -74,6 +77,10 @@ enigo = "0.6"
 
 [target.'cfg(not(windows))'.dev-dependencies]
 enigo = "0.6"
+
+# icona nell'area di notifica (su Linux richiederebbe GTK: lì non c'è)
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

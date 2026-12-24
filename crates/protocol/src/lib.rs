@@ -258,7 +258,11 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn channel(stream: Box<dyn Stream>, send: &[u8; 32], recv: &[u8; 32]) -> io::Result<(SecureWriter, SecureReader)> {
+fn channel(
+    stream: Box<dyn Stream>,
+    send: &[u8; 32],
+    recv: &[u8; 32],
+) -> io::Result<(SecureWriter, SecureReader)> {
     stream.set_timeouts(Some(IDLE_TIMEOUT), Some(IDLE_TIMEOUT))?;
     let other = stream.try_clone_box()?;
     Ok((
@@ -274,7 +278,10 @@ fn channel(stream: Box<dyn Stream>, send: &[u8; 32], recv: &[u8; 32]) -> io::Res
 
 /// Lato di chi controlla. La password non viaggia mai in rete (SPAKE2):
 /// nemmeno il relay può provarla offline.
-pub fn handshake_viewer<S: Stream + 'static>(s: S, password: &str) -> io::Result<(SecureWriter, SecureReader)> {
+pub fn handshake_viewer<S: Stream + 'static>(
+    s: S,
+    password: &str,
+) -> io::Result<(SecureWriter, SecureReader)> {
     let mut s: Box<dyn Stream> = Box::new(s);
     s.set_timeouts(Some(Duration::from_secs(15)), Some(Duration::from_secs(15)))?;
     let mut states = Vec::new();

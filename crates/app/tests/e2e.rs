@@ -75,8 +75,12 @@ fn start() -> (Arc<Host>, String, String, std::path::PathBuf) {
     thread::spawn(move || astro_relay::serve(relay, None));
 
     let dir = std::env::temp_dir().join(format!("astrodesk-test-{}", astrodesk::config::new_id()));
-    let config =
-        Config { relay: relay_addr.clone(), fixed_password: "password-fissa".into(), ..Config::default() };
+    let config = Config {
+        relay: relay_addr.clone(),
+        fixed_password: "password-fissa".into(),
+        ask_approval: false,
+        ..Config::default()
+    };
     let host = Host::new(config, dir.clone(), Box::new(|| {}));
 
     let direct = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -132,8 +136,11 @@ fn sessione_tramite_relay_e_diretta() {
     let s = connect(&id, &password, &relay).unwrap();
     let (w, h, area) = first_frame(&s);
     assert_eq!(area, w * h, "il primo fotogramma deve coprire tutto lo schermo");
-    println!("schermo {w}x{h}");
+    println!("schermo {w}x{h}, via {}", s.link);
     assert!(host.active_session().is_some());
+    // Sulla stessa macchina la via diretta si apre sempre
+    assert_eq!(s.link, "P2P");
+    assert_eq!(host.active_session().unwrap().0, "p2p");
 
     // Un secondo viewer viene rifiutato
     assert!(failure(connect(&direct, &password, &relay)).contains("già in una sessione"));
@@ -183,6 +190,32 @@ fn sessione_tramite_relay_e_diretta() {
     s.send(Msg::GetFile(source.join("non-esiste").to_string_lossy().into_owned()));
     assert!(notice(&s).starts_with("Download fallito"));
 
+    // Chat nei due sensi
+    s.send(Msg::Chat("ciao dal viewer".into()));
+    wait("chat all'host", || {
+        host.chat.lock().unwrap().iter().any(|m| !m.0 && m.1 == "ciao dal viewer").then_some(())
+    });
+    host.send_chat("ciao dall'host");
+    let got = event(&s, "chat al viewer", |e| if let Event::Chat(t) = e { Some(t) } else { None });
+    assert_eq!(got, "ciao dall'host");
+    let hello = host.remote.lock().unwrap().clone().expect("hello del viewer");
+    assert_eq!(hello.version, env!("CARGO_PKG_VERSION"));
+
+    // Cartelle nei due sensi, con sottocartelle
+    let tree = source.join("Albero");
+    std::fs::create_dir_all(tree.join("sotto/profondo")).unwrap();
+    std::fs::write(tree.join("a.txt"), "uno").unwrap();
+    std::fs::write(tree.join("sotto/profondo/b.bin"), vec![7u8; 300_000]).unwrap();
+    s.send_file(tree.clone());
+    wait("cartella caricata", || {
+        std::fs::read(dir.join("Albero/sotto/profondo/b.bin")).ok().filter(|d| d.len() == 300_000).map(|_| ())
+    });
+    assert_eq!(std::fs::read_to_string(dir.join("Albero/a.txt")).unwrap(), "uno");
+    s.send(Msg::GetFolder(tree.to_string_lossy().into_owned()));
+    let text = notice(&s);
+    assert!(text.contains("2 file"), "{text}");
+    assert_eq!(std::fs::read(received_dir().join("Albero/sotto/profondo/b.bin")).unwrap().len(), 300_000);
+
     // Permessi tolti a sessione aperta: niente tasti né file
     {
         let mut c = host.config.lock().unwrap();
@@ -215,6 +248,37 @@ fn sessione_tramite_relay_e_diretta() {
 
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(received_dir());
+}
+
+#[test]
+fn conferma_di_accesso() {
+    let (host, relay, direct, dir) = start();
+    host.config.lock().unwrap().ask_approval = true;
+    let password = host.temp_password.lock().unwrap().clone();
+
+    // Rifiutata
+    let s = connect(&direct, &password, &relay).unwrap();
+    event(&s, "attesa", |e| matches!(e, Event::Waiting).then_some(()));
+    wait("richiesta", || host.pending_approval());
+    host.decide(false);
+    assert!(notice(&s).contains("rifiutato"));
+    wait("host libero", || host.active_session().is_none().then_some(()));
+
+    // Accettata: poi arrivano i fotogrammi
+    let password = host.temp_password.lock().unwrap().clone();
+    let s = connect(&direct, &password, &relay).unwrap();
+    wait("richiesta", || host.pending_approval());
+    host.decide(true);
+    event(&s, "accettata", |e| matches!(e, Event::Accepted).then_some(()));
+    first_frame(&s);
+    drop(s);
+    wait("fine", || host.active_session().is_none().then_some(()));
+
+    // La password fissa non chiede conferma
+    let s = connect(&direct, "password-fissa", &relay).unwrap();
+    first_frame(&s);
+    assert!(host.pending_approval().is_none());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

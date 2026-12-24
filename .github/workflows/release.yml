@@ -23,6 +23,15 @@ jobs:
           cp target/release/astrodesk.exe dist/AstroDesk-windows-x86_64.exe
           cp target/release/astro-relay.exe dist/astro-relay-windows-x86_64.exe
           python scripts/third-party.py > dist/THIRD_PARTY_LICENSES.txt
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          # Di solito è già nell'immagine del runner
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $v = $env:GITHUB_REF_NAME -replace '^v', ''
+          & $iscc "/DAppVersion=$v" packaging\windows\astrodesk.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v5
         with: { name: windows, path: dist }
   linux:
@@ -31,7 +40,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxrandr-dev libxkbcommon-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libclang-dev pkg-config musl-tools
+      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxrandr-dev libxkbcommon-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libasound2-dev libclang-dev pkg-config musl-tools
       - run: rustup target add x86_64-unknown-linux-musl
       - run: cargo build --release --locked -p astrodesk
       - run: cargo build --release --locked -p astro-relay --target x86_64-unknown-linux-musl
@@ -41,6 +50,29 @@ jobs:
           cp crates/app/assets/icon.png pkg/AstroDesk/astrodesk.png
           tar -C pkg -czf dist/AstroDesk-linux-x86_64.tar.gz AstroDesk
           cp target/x86_64-unknown-linux-musl/release/astro-relay dist/astro-relay-linux-x86_64
+      - name: .deb e AppImage
+        run: |
+          # Versioni fisse e controllate: cambiando versione si aggiorna anche lo SHA-256
+          mkdir tools
+          curl -fsSL --retry 3 -o tools/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 3 -o tools/runtime \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c <<EOF
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  tools/appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  tools/runtime
+          EOF
+          chmod +x tools/appimagetool
+          python3 scripts/third-party.py > tools/THIRD_PARTY_LICENSES.txt
+          APPIMAGETOOL="$PWD/tools/appimagetool" RUNTIME="$PWD/tools/runtime" \
+            THIRD_PARTY="$PWD/tools/THIRD_PARTY_LICENSES.txt" \
+            sh packaging/linux/build-packages.sh "${GITHUB_REF_NAME#v}" target/release/astrodesk dist
+      - name: The .deb installs on a clean Ubuntu 24.04
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:24.04 sh -ec '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/AstroDesk-linux-amd64.deb >/dev/null
+            if ldd /usr/bin/astrodesk | grep "not found"; then exit 1; fi'
       - uses: actions/upload-artifact@v5
         with: { name: linux, path: dist }
   macos:
@@ -74,12 +106,27 @@ jobs:
           codesign --force --deep -s - pkg/AstroDesk.app
           codesign -s - --force dist/astro-relay-macos
           ditto -c -k --keepParent pkg/AstroDesk.app dist/AstroDesk-macos-universal.zip
+      - name: Disk image (.dmg)
+        run: |
+          mkdir dmg
+          ditto pkg/AstroDesk.app dmg/AstroDesk.app
+          ln -s /Applications dmg/Applications
+          # hdiutil sui runner a volte risponde "Resource busy": si riprova
+          for i in 1 2 3; do
+            hdiutil create -volname AstroDesk -srcfolder dmg -ov -format UDZO \
+              dist/AstroDesk-macos-universal.dmg && break
+            sleep 10
+          done
+          hdiutil verify dist/AstroDesk-macos-universal.dmg
       - name: Add to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$GITHUB_REF_NAME" -p SHA256SUMS.txt -D sums
-          (cd dist && shasum -a 256 * >> ../sums/SHA256SUMS.txt)
+          (cd dist && shasum -a 256 * > ../mac-sums.txt)
+          # Rilanciando il job le righe vecchie del Mac si tolgono: l'app legge la prima che trova
+          awk 'NR == FNR { seen[$2] = 1; print; next } !($2 in seen)' mac-sums.txt sums/SHA256SUMS.txt > merged.txt
+          mv merged.txt sums/SHA256SUMS.txt
           gh release upload "$GITHUB_REF_NAME" dist/* sums/SHA256SUMS.txt --clobber
   publish:
     needs: [windows, linux]

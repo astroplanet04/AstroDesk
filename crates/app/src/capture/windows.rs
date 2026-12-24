@@ -1,7 +1,9 @@
-//! Cattura dello schermo su Windows con GDI.
+//! Cattura dello schermo su Windows: Desktop Duplication, oppure GDI dove non è disponibile.
 
+use super::dxgi::DxgiGrabber;
 use super::{Area, Shot};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::{
@@ -33,75 +35,175 @@ pub fn monitors() -> Vec<Area> {
     list
 }
 
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
 pub struct Grabber {
-    screen: HDC,
-    mem: HDC,
-    bitmap: HBITMAP,
-    bits: *mut u8,
     pub area: Area,
+    gdi: GdiGrabber,
+    dxgi: Option<DxgiGrabber>,
+    retry_at: Instant,
+    retry_delay: Duration,
 }
 
 impl Grabber {
     pub fn new(area: Area) -> Option<Self> {
-        unsafe {
-            let screen = GetDC(null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = area.w;
-            info.bmiHeader.biHeight = -area.h; // negativo = righe dall'alto
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            let mut bits = null_mut();
-            let bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bitmap.is_null() {
-                DeleteDC(mem);
-                ReleaseDC(null_mut(), screen);
-                return None;
-            }
-            SelectObject(mem, bitmap);
-            Some(Self { screen, mem, bitmap, bits: bits.cast(), area })
-        }
+        // DXGI si apre al primo grab: chi sostituisce un Grabber ha ancora aperto quello vecchio,
+        // e Windows rifiuta due duplicazioni dello stesso schermo
+        let gdi = GdiGrabber::new(area)?;
+        Some(Self { area, gdi, dxgi: None, retry_at: Instant::now(), retry_delay: RETRY_MIN })
     }
 
     /// Pixel BGRA; None se lo schermo non è accessibile (UAC, blocco).
     pub fn grab(&mut self) -> Option<Shot<'_>> {
-        let a = self.area;
-        unsafe {
-            if BitBlt(self.mem, 0, 0, a.w, a.h, self.screen, a.x, a.y, SRCCOPY | CAPTUREBLT) == 0 {
-                return None;
-            }
-            self.draw_cursor();
-            GdiFlush();
-            let data = std::slice::from_raw_parts(self.bits, (a.w * a.h * 4) as usize);
-            Some(Shot { width: a.w as usize, height: a.h as usize, data })
+        if self.dxgi.is_none() && Instant::now() >= self.retry_at {
+            self.dxgi = DxgiGrabber::new(self.area);
+            // Dove DXGI non esiste i tentativi diventano sempre più rari
+            self.retry_delay =
+                if self.dxgi.is_some() { RETRY_MIN } else { (self.retry_delay * 2).min(RETRY_MAX) };
+            self.retry_at = Instant::now() + self.retry_delay;
         }
+        if self.dxgi.as_mut().is_some_and(|d| d.grab().is_some()) {
+            return self.dxgi.as_ref().map(|d| d.shot());
+        }
+        if self.dxgi.take().is_some() {
+            self.retry_at = Instant::now() + self.retry_delay;
+        }
+        self.gdi.grab()
     }
 
-    unsafe fn draw_cursor(&self) {
-        let mut ci: CURSORINFO = std::mem::zeroed();
-        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-        if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 {
-            return;
-        }
-        let mut icon: ICONINFO = std::mem::zeroed();
-        if GetIconInfo(ci.hCursor, &mut icon) == 0 {
-            return;
-        }
-        let x = ci.ptScreenPos.x - self.area.x - icon.xHotspot as i32;
-        let y = ci.ptScreenPos.y - self.area.y - icon.yHotspot as i32;
-        DrawIconEx(self.mem, x, y, ci.hCursor, 0, 0, 0, null_mut(), DI_NORMAL);
-        // GetIconInfo crea due bitmap da liberare
-        DeleteObject(icon.hbmMask);
-        DeleteObject(icon.hbmColor);
+    #[cfg(test)]
+    pub(super) fn uses_dxgi(&self) -> bool {
+        self.dxgi.is_some()
     }
 }
 
-impl Drop for Grabber {
+/// Bitmap in memoria su cui GDI può disegnare: pixel BGRA, righe dall'alto.
+pub(super) struct Canvas {
+    dc: HDC,
+    bitmap: HBITMAP,
+    bits: *mut u8,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Canvas {
+    pub fn new(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h; // negativo = righe dall'alto
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            SelectObject(dc, bitmap);
+            Some(Self { dc, bitmap, bits: bits.cast(), w: w as usize, h: h as usize })
+        }
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.bits, self.w * self.h * 4) }
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.w * self.h * 4) }
+    }
+
+    pub fn draw(&mut self, c: &Cursor) {
+        unsafe {
+            DrawIconEx(self.dc, c.x, c.y, c.icon, 0, 0, 0, null_mut(), DI_NORMAL);
+            GdiFlush();
+        }
+    }
+}
+
+impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
-            DeleteDC(self.mem);
+            DeleteDC(self.dc);
             DeleteObject(self.bitmap);
+        }
+    }
+}
+
+/// Puntatore del mouse, con la posizione relativa allo schermo catturato.
+pub(super) struct Cursor {
+    icon: HCURSOR,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// None se il puntatore è nascosto.
+pub(super) fn cursor(area: Area) -> Option<Cursor> {
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 {
+            return None;
+        }
+        let mut icon: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(ci.hCursor, &mut icon) == 0 {
+            return None;
+        }
+        let mut mask: BITMAP = std::mem::zeroed();
+        GetObjectW(icon.hbmMask, std::mem::size_of::<BITMAP>() as i32, &mut mask as *mut _ as _);
+        // Senza colori la maschera contiene due immagini, una sopra l'altra
+        let h = if icon.hbmColor.is_null() { mask.bmHeight / 2 } else { mask.bmHeight };
+        // GetIconInfo crea due bitmap da liberare
+        DeleteObject(icon.hbmMask);
+        DeleteObject(icon.hbmColor);
+        Some(Cursor {
+            icon: ci.hCursor,
+            x: ci.ptScreenPos.x - area.x - icon.xHotspot as i32,
+            y: ci.ptScreenPos.y - area.y - icon.yHotspot as i32,
+            w: mask.bmWidth,
+            h,
+        })
+    }
+}
+
+pub(super) struct GdiGrabber {
+    screen: HDC,
+    canvas: Canvas,
+    area: Area,
+}
+
+impl GdiGrabber {
+    pub fn new(area: Area) -> Option<Self> {
+        let canvas = Canvas::new(area.w, area.h)?;
+        Some(Self { screen: unsafe { GetDC(null_mut()) }, canvas, area })
+    }
+
+    pub fn grab(&mut self) -> Option<Shot<'_>> {
+        let a = self.area;
+        unsafe {
+            if BitBlt(self.canvas.dc, 0, 0, a.w, a.h, self.screen, a.x, a.y, SRCCOPY | CAPTUREBLT) == 0 {
+                return None;
+            }
+            if let Some(c) = cursor(a) {
+                self.canvas.draw(&c);
+            }
+            GdiFlush();
+        }
+        Some(Shot { width: self.canvas.w, height: self.canvas.h, data: self.canvas.pixels() })
+    }
+}
+
+impl Drop for GdiGrabber {
+    fn drop(&mut self) {
+        unsafe {
             ReleaseDC(null_mut(), self.screen);
         }
     }

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Punto di ingresso dell'AppImage
+here=$(dirname "$(readlink -f "$0")")
+exec "$here/usr/bin/astrodesk" "$@"

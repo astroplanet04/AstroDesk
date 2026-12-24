@@ -22,14 +22,14 @@ fn fake_host(listener: TcpListener, jpeg: Vec<u8>, width: u32, height: u32) {
             Msg::ListDir(_) => {
                 let e = |name: &str, dir, size| Entry { name: name.into(), dir, size };
                 let entries = Ok(vec![
-                    e("Clienti", true, 0),
-                    e("Fatture", true, 0),
-                    e("Progetti", true, 0),
-                    e("backup-sito.zip", false, 48_300_000),
-                    e("listino-2026.pdf", false, 1_240_000),
-                    e("note.txt", false, 2_100),
+                    e("Clients", true, 0),
+                    e("Invoices", true, 0),
+                    e("Projects", true, 0),
+                    e("site-backup.zip", false, 48_300_000),
+                    e("price-list-2026.pdf", false, 1_240_000),
+                    e("notes.txt", false, 2_100),
                 ]);
-                Msg::Dir { path: "D:\\Lavoro".into(), entries }
+                Msg::Dir { path: "D:\\Work".into(), entries }
             }
             _ => continue,
         };
@@ -99,12 +99,17 @@ fn main() -> eframe::Result {
         target: target.into(),
         name: name.into(),
         last: now() - ago,
+        secret: String::new(),
     };
-    let mut config =
-        Config { id: "123456789".into(), relay: "relay.example.com".into(), ..Config::default() };
+    let mut config = Config {
+        id: "123456789".into(),
+        relay: "relay.example.com".into(),
+        language: "en".into(),
+        ..Config::default()
+    };
     config.recents = vec![
-        recent(&addr, "PC ufficio", 300),
-        recent("192.168.1.20", "Server di casa", 7_200),
+        recent(&addr, "Office PC", 300),
+        recent("192.168.1.20", "Home server", 7_200),
         recent("456789123", "", 90_000),
     ];
     let mut options = ui::window_options();

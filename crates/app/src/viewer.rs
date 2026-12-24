@@ -1,7 +1,8 @@
 //! Lato di chi controlla: connessione, ricezione video, invio comandi e file.
 
 use crate::host::{dial, with_port};
-use crate::transfer::{send_file, Receiver};
+use crate::p2p;
+use crate::transfer::{send_file, send_folder, Receiver};
 use astro_protocol::*;
 use std::io;
 use std::path::PathBuf;
@@ -29,8 +30,16 @@ pub enum Event {
     Frame(Frame),
     Monitors(Vec<Monitor>, usize),
     Notice(String),
-    Permissions { input: bool, files: bool },
+    Permissions {
+        input: bool,
+        files: bool,
+    },
     Dir(String, Result<Vec<Entry>, String>),
+    /// l'utente del PC remoto deve accettare
+    Waiting,
+    Accepted,
+    Hello(Hello),
+    Chat(String),
     Closed(String),
 }
 
@@ -50,6 +59,10 @@ pub struct Session {
     /// stato dell'ultimo trasferimento
     pub progress: Arc<Mutex<String>>,
     pub stats: Arc<Mutex<Stats>>,
+    /// "TCP" o "P2P"
+    pub link: &'static str,
+    /// audio del PC remoto acceso
+    sound: Arc<AtomicBool>,
 }
 
 /// Un ID è composto da 9 cifre (spazi ammessi); il resto è un indirizzo IP o un nome.
@@ -68,8 +81,16 @@ fn open(target: &str, password: &str, relay: &str) -> io::Result<(SecureWriter, 
             s.set_read_timeout(Some(Duration::from_secs(15)))?;
             write_line(&mut s, &format!("CONNECT {id}"))?;
             let reply = read_line(&mut s)?;
-            if reply != "OK" {
+            // "OK" oppure "OK <sid>" (il sid serve al collegamento diretto p2p)
+            if reply != "OK" && !reply.starts_with("OK ") {
                 return Err(io::Error::other(reply.trim_start_matches("ERR ").to_string()));
+            }
+            let _ = s.set_nodelay(true);
+            // Relay nuovo: prova la via diretta, altrimenti si resta sul relay
+            if let Some(sid) = reply.strip_prefix("OK ") {
+                if let Some(direct) = p2p::upgrade(&s, Some(sid), p2p::Role::Viewer, p2p::PUNCH_TIMEOUT)? {
+                    return handshake_viewer(direct, password.trim());
+                }
             }
             s
         }
@@ -103,6 +124,8 @@ impl Session {
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (writer, mut reader) = open(target, password, relay)?;
+        let link = writer.kind();
+        let sound = Arc::new(AtomicBool::new(false));
         let writer = Arc::new(Mutex::new(writer));
         let events = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -111,6 +134,7 @@ impl Session {
         let stats = Arc::new(Mutex::new(Stats::default()));
         let started = Instant::now();
         let (queue, rx) = channel::<Msg>();
+        let _ = queue.send(Msg::Hello(crate::host::my_hello()));
 
         // Invio: coda separata così l'interfaccia non si blocca mai
         let w = writer.clone();
@@ -138,8 +162,12 @@ impl Session {
         // Ricezione e decodifica
         let (ev, al, cl) = (events.clone(), alive.clone(), clipboard.clone());
         let (pr, st) = (progress.clone(), stats.clone());
+        let (q, snd) = (queue.clone(), sound.clone());
         thread::spawn(move || {
             let mut files = Receiver::new(download_dir);
+            let mut video: Option<crate::video::Decoder> = None;
+            let mut player: Option<crate::audio::Player> = None;
+            let mut asked_key = Instant::now() - Duration::from_secs(5);
             let (mut window, mut frames, mut bytes) = (Instant::now(), 0u32, 0u64);
             let reason = loop {
                 let msg = match reader.recv() {
@@ -163,10 +191,58 @@ impl Session {
                         let patches = tiles.iter().filter_map(|t| decode(t, width, height)).collect();
                         Event::Frame(Frame { width, height, patches })
                     }
+                    Msg::Video { width, height, key, data } => {
+                        frames += 1;
+                        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                            break "Dati video non validi".to_string();
+                        }
+                        if key || video.is_none() {
+                            video = video.or_else(crate::video::Decoder::new);
+                        }
+                        // il fotogramma va comunque confermato, anche se non si decodifica
+                        let decoded = video.as_mut().and_then(|d| d.decode(&data));
+                        match decoded {
+                            Some((w, h, rgb)) if rgb.len() == w * h * 3 => Event::Frame(Frame {
+                                width: w,
+                                height: h,
+                                patches: vec![Patch { x: 0, y: 0, w, h, rgb }],
+                            }),
+                            _ => {
+                                // perso il filo: chiede un keyframe, al massimo uno al secondo
+                                if asked_key.elapsed() > Duration::from_secs(1) {
+                                    asked_key = Instant::now();
+                                    let _ = q.send(Msg::RequestKeyframe);
+                                }
+                                let _ = q.send(Msg::FrameAck);
+                                continue;
+                            }
+                        }
+                    }
+                    Msg::Audio { rate, channels, data } => {
+                        if snd.load(Ordering::SeqCst) {
+                            if player.is_none() {
+                                player = crate::audio::Player::new();
+                            }
+                            if let Some(p) = &player {
+                                p.push(rate, channels, &data);
+                            }
+                        } else {
+                            player = None;
+                        }
+                        continue;
+                    }
                     Msg::Monitors { list, current } => Event::Monitors(list, current),
                     Msg::Notice(t) => Event::Notice(t),
                     Msg::Permissions { input, files, .. } => Event::Permissions { input, files },
                     Msg::Dir { path, entries } => Event::Dir(path, entries),
+                    Msg::Waiting => Event::Waiting,
+                    Msg::Accepted => Event::Accepted,
+                    Msg::Hello(h) => Event::Hello(h),
+                    Msg::Chat(t) => Event::Chat(t.chars().take(4000).collect()),
+                    Msg::FileInFolder { path, size } => match files.start_in_folder(&path, size) {
+                        Ok(()) => continue,
+                        Err(e) => Event::Notice(format!("Impossibile salvare {path}: {e}")),
+                    },
                     Msg::Pong(sent) => {
                         let now = started.elapsed().as_millis() as u64 + 1;
                         st.lock().unwrap().ping_ms = now.saturating_sub(sent);
@@ -184,7 +260,7 @@ impl Session {
                         Ok(None) => continue,
                         Err(e) => Event::Notice(format!("Download fallito: {e}")),
                     },
-                    Msg::FileEnd => match files.end() {
+                    Msg::FileEnd => match files.end().filter(|_| !files.last_in_folder) {
                         Some(path) => Event::Notice(format!("Scaricato in {}", path.display())),
                         None => continue,
                     },
@@ -229,6 +305,16 @@ impl Session {
         let (w, al, pr) = (writer.clone(), alive.clone(), progress.clone());
         thread::spawn(move || {
             for path in paths {
+                if path.is_dir() {
+                    let result = send_folder(&w, &path, &al, |name, i, n| {
+                        *pr.lock().unwrap() = format!("Invio {name} ({i}/{n})");
+                    });
+                    *pr.lock().unwrap() = match result {
+                        Ok((name, n)) => format!("Inviata la cartella {name} ({n} file)"),
+                        Err(e) => format!("Invio fallito: {e}"),
+                    };
+                    continue;
+                }
                 let result = send_file(&w, &path, &al, |name, pct| {
                     *pr.lock().unwrap() = format!("Invio {name}: {pct}%");
                 });
@@ -239,7 +325,17 @@ impl Session {
             }
         });
 
-        Ok(Self { writer, queue, events, alive, uploads, progress, stats })
+        Ok(Self { writer, queue, events, alive, uploads, progress, stats, link, sound })
+    }
+
+    /// Accende o spegne l'audio del PC remoto.
+    pub fn set_audio(&self, on: bool) {
+        self.sound.store(on, Ordering::SeqCst);
+        self.send(Msg::AudioEnable(on));
+    }
+
+    pub fn audio_on(&self) -> bool {
+        self.sound.load(Ordering::SeqCst)
     }
 
     pub fn send(&self, msg: Msg) {

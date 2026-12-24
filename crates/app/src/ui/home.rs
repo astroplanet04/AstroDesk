@@ -1,8 +1,9 @@
 //! Pagina iniziale: questo PC a sinistra, connessione e recenti a destra.
 
+use super::i18n::t;
 use super::theme::{self, icon, muted};
 use super::{App, Page};
-use crate::config::{new_password, now};
+use crate::config::now;
 use crate::viewer::parse_id;
 use eframe::egui::{self, RichText};
 use std::sync::atomic::Ordering;
@@ -42,34 +43,34 @@ impl App {
             ui.label(RichText::new("AstroDesk").font(theme::semibold(19.0)));
         });
         ui.add_space(28.0);
-        ui.label(muted("ID di questo PC"));
-        let id = self.host.config.lock().unwrap().id.clone();
+        ui.label(muted(t("ID di questo PC")));
+        let id = self.host.shown_id();
         ui.horizontal(|ui| {
             ui.label(RichText::new(pretty(&id)).font(theme::semibold(31.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_button(ui, icon::COPY, "Copia ID").clicked() {
+                if theme::icon_button(ui, icon::COPY, t("Copia ID")).clicked() {
                     ui.ctx().copy_text(id.clone());
                 }
             });
         });
         ui.add_space(12.0);
-        ui.label(muted("Password temporanea"));
+        ui.label(muted(t("Password temporanea")));
         let password = self.host.temp_password.lock().unwrap().clone();
         ui.horizontal(|ui| {
             ui.label(RichText::new(&password).monospace().size(21.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_button(ui, icon::COPY, "Copia password").clicked() {
+                if theme::icon_button(ui, icon::COPY, t("Copia password")).clicked() {
                     ui.ctx().copy_text(password.clone());
                 }
-                if theme::icon_button(ui, icon::REFRESH, "Genera una nuova password").clicked() {
-                    *self.host.temp_password.lock().unwrap() = new_password();
+                if theme::icon_button(ui, icon::REFRESH, t("Genera una nuova password")).clicked() {
+                    self.host.new_temp_password();
                 }
             });
         });
-        ui.label(muted("Cambia dopo ogni sessione.").small());
+        ui.label(muted(t("Cambia dopo ogni sessione.")).small());
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            if theme::labeled_button(ui, icon::SETTINGS, "Impostazioni").clicked() {
+            if theme::labeled_button(ui, icon::SETTINGS, t("Impostazioni")).clicked() {
                 self.message = None;
                 self.page = Page::Settings;
             }
@@ -89,43 +90,46 @@ impl App {
     }
 
     fn connect_form(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Controlla un PC").font(theme::semibold(26.0)));
+        ui.label(RichText::new(t("Controlla un PC")).font(theme::semibold(26.0)));
         ui.add_space(8.0);
         let width = ui.available_width();
-        ui.label(muted("ID o indirizzo IP"));
-        let target = theme::field(ui, &mut self.target, "123 456 789 oppure 192.168.1.20", false, width);
-        ui.label(muted("Password"));
+        ui.label(muted(t("ID o indirizzo IP")));
+        let target = theme::field(ui, &mut self.target, t("123 456 789 oppure 192.168.1.20"), false, width);
+        ui.label(muted(t("Password")));
         let field = theme::field(ui, &mut self.password, "", true, width);
         if std::mem::take(&mut self.focus_password) {
             field.request_focus();
         }
         let enter =
             (target.lost_focus() || field.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.checkbox(&mut self.save_password, muted(t("Ricorda la password (salvata cifrata)")).small());
         let busy = self.connecting.is_some();
         let ready = !busy && !self.target.trim().is_empty() && !self.password.is_empty();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if theme::primary(ui, ready, "Connetti").clicked() || (enter && ready) {
+            if theme::primary(ui, ready, t("Connetti")).clicked() || (enter && ready) {
                 let (target, password) = (self.target.clone(), self.password.clone());
                 self.connect(ui.ctx(), &target, &password);
             }
             if busy {
                 ui.spinner();
-                ui.label(muted("Connessione in corso"));
+                ui.label(muted(t("Connessione in corso")));
             } else if let Some((text, error)) = &self.message {
                 let color = if *error { egui::Color32::from_rgb(255, 128, 122) } else { theme::MUTED };
-                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                ui.add(egui::Label::new(RichText::new(super::i18n::dynamic(text)).color(color)).wrap());
             } else if parse_id(&self.target).is_some() && self.host.config.lock().unwrap().relay.is_empty() {
-                ui.add(egui::Label::new(muted("Per usare l'ID imposta un relay nelle Impostazioni")).wrap());
+                ui.add(
+                    egui::Label::new(muted(t("Per usare l'ID imposta un relay nelle Impostazioni"))).wrap(),
+                );
             }
         });
     }
 
     fn recents(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Recenti").font(theme::semibold(17.0)));
+        ui.label(RichText::new(t("Recenti")).font(theme::semibold(17.0)));
         let list = self.host.config.lock().unwrap().recents.clone();
         if list.is_empty() {
-            ui.label(muted("I PC a cui ti colleghi compaiono qui. Le password non vengono salvate."));
+            ui.label(muted(t("I PC a cui ti colleghi compaiono qui.")));
             return;
         }
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -147,11 +151,11 @@ impl App {
             ui.add_space(6.0);
 
             if let Some((_, name)) = self.renaming.as_mut().filter(|(t, _)| *t == recent.target) {
-                let edit = theme::field(ui, name, "Nome del PC", false, 260.0);
+                let edit = theme::field(ui, name, t("Nome del PC"), false, 260.0);
                 if !edit.has_focus() && !edit.lost_focus() {
                     edit.request_focus();
                 }
-                let done = theme::icon_button(ui, icon::DONE, "Salva nome").clicked();
+                let done = theme::icon_button(ui, icon::DONE, t("Salva nome")).clicked();
                 if done || edit.lost_focus() {
                     let mut c = self.host.config.lock().unwrap();
                     if let Some(r) = c.recents.iter_mut().find(|r| r.target == recent.target) {
@@ -165,6 +169,8 @@ impl App {
             }
 
             let time = theme::ago(now().saturating_sub(recent.last));
+            let time =
+                if recent.secret.is_empty() { time } else { format!("{time}, {}", t("password salvata")) };
             let (title, note) = match recent.name.as_str() {
                 "" => (pretty(&recent.target), time),
                 name => (name.to_string(), format!("{}, {time}", pretty(&recent.target))),
@@ -176,20 +182,33 @@ impl App {
             });
             if inside {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::icon_button(ui, icon::DELETE, "Togli dai recenti").clicked() {
+                    if theme::icon_button(ui, icon::DELETE, t("Togli dai recenti")).clicked() {
                         let mut c = self.host.config.lock().unwrap();
                         c.recents.retain(|r| r.target != recent.target);
                         c.save();
                     }
-                    if theme::icon_button(ui, icon::EDIT, "Rinomina").clicked() {
+                    if !recent.secret.is_empty() && ui.small_button(t("Dimentica password")).clicked() {
+                        let mut c = self.host.config.lock().unwrap();
+                        if let Some(r) = c.recents.iter_mut().find(|r| r.target == recent.target) {
+                            r.secret.clear();
+                        }
+                        c.save();
+                    }
+                    if theme::icon_button(ui, icon::EDIT, t("Rinomina")).clicked() {
                         self.renaming = Some((recent.target.clone(), recent.name.clone()));
                     }
                 });
             }
             if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.target = pretty(&recent.target);
-                self.focus_password = true;
                 self.message = None;
+                match recent.password() {
+                    Some(pw) if self.connecting.is_none() => {
+                        self.save_password = true;
+                        self.connect(ui.ctx(), &recent.target, &pw);
+                    }
+                    _ => self.focus_password = true,
+                }
             }
         }
     }

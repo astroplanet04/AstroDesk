@@ -4,10 +4,10 @@ use astro_protocol::Tile;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use rayon::prelude::*;
 
-#[cfg(not(windows))]
-mod other;
 #[cfg(windows)]
 mod dxgi;
+#[cfg(not(windows))]
+mod other;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(windows))]

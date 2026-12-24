@@ -1,5 +1,6 @@
 //! Banner "aggiornamento disponibile" in cima alla finestra.
 
+use super::i18n::{fill, t};
 use super::theme::{self, muted};
 use super::App;
 use crate::update::{self, Release};
@@ -93,15 +94,14 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("●").color(theme::ACCENT).small());
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(fill(
                                 "AstroDesk {} è disponibile (hai la {}). Vuoi aggiornare?",
-                                release.version,
-                                env!("CARGO_PKG_VERSION")
+                                &[&release.version, &env!("CARGO_PKG_VERSION")],
                             ))
                             .small(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(RichText::new("No").small()).clicked() {
+                            if ui.button(RichText::new(t("No")).small()).clicked() {
                                 if *dont_show {
                                     let mut c = self.host.config.lock().unwrap();
                                     c.hide_update = release.version.clone();
@@ -109,9 +109,10 @@ impl App {
                                 }
                                 next = Some(Updater::Hidden);
                             }
-                            let yes =
-                                egui::Button::new(RichText::new("Aggiorna").small().color(theme::ON_ACCENT))
-                                    .fill(theme::ACCENT);
+                            let yes = egui::Button::new(
+                                RichText::new(t("Aggiorna")).small().color(theme::ON_ACCENT),
+                            )
+                            .fill(theme::ACCENT);
                             if ui.add(yes).clicked() {
                                 let (tx, rx) = channel();
                                 let (r, ctx) = (release.clone(), ui.ctx().clone());
@@ -123,13 +124,13 @@ impl App {
                             }
                         });
                     });
-                    ui.checkbox(dont_show, muted("Spunta se non vuoi vedere più questo banner").small());
+                    ui.checkbox(dont_show, muted(t("Spunta se non vuoi vedere più questo banner")).small());
                 }
                 Updater::Installing(release, _) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new(format!("Download di AstroDesk {} in corso…", release.version))
+                            RichText::new(fill("Download di AstroDesk {} in corso…", &[&release.version]))
                                 .small(),
                         );
                     });
@@ -137,7 +138,7 @@ impl App {
                 }
                 Updater::Failed(release, error) => {
                     ui.horizontal(|ui| {
-                        let text = format!("Aggiornamento non riuscito: {error}");
+                        let text = super::i18n::dynamic(&format!("Aggiornamento non riuscito: {error}"));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(text).small().color(egui::Color32::from_rgb(255, 128, 122)),
@@ -145,11 +146,11 @@ impl App {
                             .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(RichText::new("Chiudi").small()).clicked() {
+                            if ui.button(RichText::new(t("Chiudi")).small()).clicked() {
                                 next = Some(Updater::Hidden);
                             }
                             if !release.page.is_empty() {
-                                ui.hyperlink_to(RichText::new("Scarica dal sito").small(), &release.page);
+                                ui.hyperlink_to(RichText::new(t("Scarica dal sito")).small(), &release.page);
                             }
                         });
                     });

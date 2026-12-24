@@ -22,11 +22,36 @@ struct Incoming {
 pub struct Receiver {
     dir: PathBuf,
     current: Option<Incoming>,
+    /// cartella in arrivo -> cartella creata qui (nome reso unico)
+    folders: std::collections::HashMap<String, PathBuf>,
+    /// l'ultimo file finito faceva parte di una cartella (niente avviso per ogni file)
+    pub last_in_folder: bool,
 }
 
 impl Receiver {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, current: None }
+        Self { dir, current: None, folders: Default::default(), last_in_folder: false }
+    }
+
+    /// File dentro una cartella: `path` relativo con "/", es. "Foto/2026/a.jpg".
+    pub fn start_in_folder(&mut self, path: &str, size: u64) -> io::Result<()> {
+        self.discard();
+        let parts = safe_parts(path).ok_or_else(|| io::Error::other("percorso non valido"))?;
+        let (top, rest) = parts.split_first().ok_or_else(|| io::Error::other("percorso vuoto"))?;
+        let (name, subdirs) = rest.split_last().ok_or_else(|| io::Error::other("percorso senza file"))?;
+        let base = match self.folders.get(top) {
+            Some(b) => b.clone(),
+            None => {
+                let b = unique_dir(&self.dir, top)?;
+                self.folders.insert(top.clone(), b.clone());
+                b
+            }
+        };
+        let dir = subdirs.iter().fold(base, |d, p| d.join(p));
+        let (file, path) = create_download(&dir, name)?;
+        let shown = format!("{top}/{name}");
+        self.current = Some(Incoming { file, path, name: shown, size, left: size });
+        Ok(())
     }
 
     pub fn start(&mut self, name: &str, size: u64) -> io::Result<()> {
@@ -56,6 +81,7 @@ impl Receiver {
 
     /// Percorso del file finito, None se era incompleto.
     pub fn end(&mut self) -> Option<PathBuf> {
+        self.last_in_folder = self.current.as_ref().is_some_and(|f| f.name.contains('/'));
         if self.current.as_ref().is_some_and(|f| f.left == 0) {
             return self.current.take().map(|f| f.path);
         }
@@ -77,6 +103,79 @@ impl Drop for Receiver {
     }
 }
 
+/// Componenti sicuri di un percorso relativo: niente "..", ".", vuoti, nomi riservati o assoluti.
+fn safe_parts(path: &str) -> Option<Vec<String>> {
+    let parts: Vec<String> = path.split(['/', '\\']).map(clean_name).collect::<Option<_>>()?;
+    (!parts.is_empty() && parts.len() <= 64).then_some(parts)
+}
+
+/// Nome di file o cartella reso sicuro per Windows, macOS e Linux; None se non utilizzabile.
+fn clean_name(name: &str) -> Option<String> {
+    let mut clean: String =
+        name.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+    clean = clean.trim_end_matches(['.', ' ']).to_string();
+    if clean.is_empty() || clean == ".." || clean.len() > 255 {
+        return None;
+    }
+    let device = clean.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str())
+        || (device.chars().count() == 4 && (device.starts_with("COM") || device.starts_with("LPT")));
+    Some(if reserved { format!("_{clean}") } else { clean })
+}
+
+/// Crea `dir/name`, oppure `dir/name (1)` ecc. se esiste già.
+fn unique_dir(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for n in 0..1000 {
+        let candidate = if n == 0 { dir.join(name) } else { dir.join(format!("{name} ({n})")) };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("troppe cartelle con lo stesso nome"))
+}
+
+/// Spedisce una cartella con tutto il contenuto (i file uno dopo l'altro).
+/// `progress` riceve nome del file e numero di file inviati sul totale.
+pub fn send_folder(
+    writer: &Mutex<SecureWriter>,
+    root: &Path,
+    alive: &AtomicBool,
+    mut progress: impl FnMut(&str, usize, usize),
+) -> io::Result<(String, usize)> {
+    const MAX_FILES: usize = 100_000;
+    let top = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Cartella".into());
+    // Elenco completo prima di iniziare: serve il totale e i link simbolici non si seguono
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), top.clone())];
+    while let Some((dir, rel)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = format!("{rel}/{name}");
+            if kind.is_dir() {
+                stack.push((entry.path(), path));
+            } else if kind.is_file() {
+                files.push((entry.path(), path));
+                if files.len() > MAX_FILES {
+                    return Err(io::Error::other("cartella troppo grande (oltre 100.000 file)"));
+                }
+            }
+        }
+    }
+    let total = files.len();
+    for (i, (path, rel)) in files.iter().enumerate() {
+        let Ok(mut file) = File::open(path) else { continue }; // file bloccati: si saltano
+        let size = file.metadata()?.len();
+        writer.lock().unwrap().send(&Msg::FileInFolder { path: rel.clone(), size })?;
+        send_body(writer, &mut file, size, alive, |_| {})?;
+        progress(rel, i + 1, total);
+    }
+    Ok((top, total))
+}
+
 /// Spedisce un file; `progress` riceve la percentuale.
 pub fn send_file(
     writer: &Mutex<SecureWriter>,
@@ -91,8 +190,21 @@ pub fn send_file(
     }
     let size = meta.len();
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    writer.lock().unwrap().send(&Msg::FileStart { name: name.clone(), size })?;
+    send_body(writer, &mut file, size, alive, |pct| progress(&name, pct))?;
+    Ok(name)
+}
+
+/// Contenuto del file a blocchi, poi FileEnd. Un errore a metà manda FileEnd in anticipo,
+/// così chi riceve scarta il file incompleto.
+fn send_body(
+    writer: &Mutex<SecureWriter>,
+    file: &mut File,
+    size: u64,
+    alive: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> io::Result<()> {
     let put = |m: Msg| writer.lock().unwrap().send(&m);
-    put(Msg::FileStart { name: name.clone(), size })?;
     let mut buf = vec![0u8; CHUNK];
     let mut sent = 0u64;
     while sent < size {
@@ -115,11 +227,10 @@ pub fn send_file(
         };
         put(Msg::FileChunk(buf[..n].to_vec()))?;
         sent += n as u64;
-        progress(&name, sent * 100 / size);
+        progress(sent * 100 / size);
         std::thread::yield_now();
     }
-    put(Msg::FileEnd)?;
-    Ok(name)
+    put(Msg::FileEnd)
 }
 
 /// Tiene solo il nome (niente percorsi) e non sovrascrive file esistenti.

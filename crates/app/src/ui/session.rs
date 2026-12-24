@@ -1,10 +1,11 @@
 //! Vista del PC remoto: schermo, barra dei comandi e file.
 
+use super::i18n::{fill, t};
 use super::theme::{self, icon, muted};
 use super::App;
 use crate::input::{self, keys};
 use crate::viewer::{Event, Session};
-use astro_protocol::{Entry, Monitor, Msg};
+use astro_protocol::{Entry, Hello, Monitor, Msg};
 use eframe::egui::{self, Color32, RichText};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -46,6 +47,13 @@ pub(super) struct Remote {
     held: std::collections::HashSet<(u16, bool)>,
     fullscreen: bool,
     bar_visible: bool,
+    /// l'utente remoto non ha ancora accettato
+    waiting: bool,
+    remote: Option<Hello>,
+    chat: Vec<(bool, String)>,
+    chat_open: bool,
+    chat_draft: String,
+    unread: usize,
 }
 
 impl Remote {
@@ -67,6 +75,12 @@ impl Remote {
             held: Default::default(),
             fullscreen: false,
             bar_visible: false,
+            waiting: false,
+            remote: None,
+            chat: Vec::new(),
+            chat_open: false,
+            chat_draft: String::new(),
+            unread: 0,
         }
     }
 
@@ -118,6 +132,15 @@ impl Remote {
                         Err(e) => self.files.error = e,
                     }
                 }
+                Event::Waiting => self.waiting = true,
+                Event::Accepted => self.waiting = false,
+                Event::Hello(h) => self.remote = Some(h),
+                Event::Chat(t) => {
+                    self.chat.push((false, t));
+                    if !self.chat_open {
+                        self.unread += 1;
+                    }
+                }
                 Event::Closed(t) => closed = Some(t),
             }
         }
@@ -128,20 +151,25 @@ impl Remote {
     fn toolbar(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = false;
         ui.horizontal(|ui| {
-            if ui.button(RichText::new("Disconnetti").color(Color32::from_rgb(255, 128, 122))).clicked() {
+            if ui.button(RichText::new(t("Disconnetti")).color(Color32::from_rgb(255, 128, 122))).clicked() {
                 close = true;
             }
-            ui.label(RichText::new(&self.title).font(theme::semibold(14.5)));
+            ui.label(RichText::new(&self.title).font(theme::semibold(14.5))).on_hover_text(
+                self.remote
+                    .as_ref()
+                    .map(|h| format!("{} ({}, AstroDesk {})", h.name, h.os, h.version))
+                    .unwrap_or_default(),
+            );
             ui.label(muted(theme::duration(self.started.elapsed())));
             if !self.can_input {
-                ui.label(RichText::new("Solo visione").color(theme::ACCENT));
+                ui.label(RichText::new(t("Solo visione")).color(theme::ACCENT));
             }
             ui.separator();
 
             if self.monitors.len() > 1 {
-                ui.menu_button(format!("Schermo {}", self.monitor + 1), |ui| {
+                ui.menu_button(fill("Schermo {}", &[&(self.monitor + 1)]), |ui| {
                     for (i, m) in self.monitors.iter().enumerate() {
-                        let text = format!("Schermo {} ({} x {})", i + 1, m.width, m.height);
+                        let text = fill("Schermo {} ({} x {})", &[&(i + 1), &m.width, &m.height]);
                         if ui.selectable_label(self.monitor == i, text).clicked() {
                             self.session.send(Msg::SelectMonitor(i));
                             ui.close_menu();
@@ -149,9 +177,9 @@ impl Remote {
                     }
                 });
             }
-            let levels = [("Veloce", 40u8), ("Bilanciata", 65), ("Nitida", 88)];
+            let levels = [(t("Veloce"), 40u8), (t("Bilanciata"), 65), (t("Nitida"), 88)];
             let current = levels.iter().find(|l| l.1 == self.quality).map_or("", |l| l.0);
-            ui.menu_button(format!("Qualità: {}", current.to_lowercase()), |ui| {
+            ui.menu_button(fill("Qualità: {}", &[&t(current).to_lowercase()]), |ui| {
                 for (name, q) in levels {
                     if ui.selectable_label(self.quality == q, name).clicked() {
                         self.quality = q;
@@ -161,9 +189,18 @@ impl Remote {
                 }
             });
             ui.add_enabled_ui(self.can_input, |ui| {
-                ui.menu_button("Comandi", |ui| {
+                ui.menu_button(t("Comandi"), |ui| {
+                    if ui
+                        .button(t("Ctrl+Alt+Canc"))
+                        .on_hover_text("Serve il servizio di AstroDesk sul PC remoto")
+                        .clicked()
+                    {
+                        self.session.send(Msg::SecureAttention);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     for (name, keys) in SHORTCUTS {
-                        if ui.button(name).clicked() {
+                        if ui.button(t(name)).clicked() {
                             let press = keys.iter().map(|k| (k, true));
                             for (&(scan, extended), down) in
                                 press.chain(keys.iter().rev().map(|k| (k, false)))
@@ -175,7 +212,23 @@ impl Remote {
                     }
                 });
             });
-            if ui.selectable_label(self.files.open, "File").clicked() {
+            let chat = if self.unread > 0 { fill("Chat ({})", &[&self.unread]) } else { t("Chat").into() };
+            if ui.selectable_label(self.chat_open, chat).clicked() {
+                self.chat_open = !self.chat_open;
+                self.unread = 0;
+            }
+            // audio solo se il PC remoto lo sa catturare
+            if self.remote.as_ref().is_some_and(|h| h.audio) {
+                let on = self.session.audio_on();
+                if ui
+                    .selectable_label(on, t("Audio"))
+                    .on_hover_text(t("Ascolta l'audio del PC remoto"))
+                    .clicked()
+                {
+                    self.session.set_audio(!on);
+                }
+            }
+            if ui.selectable_label(self.files.open, t("File")).clicked() {
                 self.files.open = !self.files.open;
                 if self.files.open {
                     self.browse(self.files.path.clone());
@@ -184,16 +237,22 @@ impl Remote {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (symbol, hint) = if self.fullscreen {
-                    (icon::WINDOW, "Esci da schermo intero")
+                    (icon::WINDOW, t("Esci da schermo intero"))
                 } else {
-                    (icon::FULL, "Schermo intero")
+                    (icon::FULL, t("Schermo intero"))
                 };
                 if theme::icon_button(ui, symbol, hint).clicked() {
                     self.fullscreen = !self.fullscreen;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
                 let s = *self.session.stats.lock().unwrap();
-                let text = format!("{} fps   {:.1} Mbit/s   {} ms", s.fps, s.kbit as f64 / 1000.0, s.ping_ms);
+                let text = format!(
+                    "{} fps   {:.1} Mbit/s   {} ms   {}",
+                    s.fps,
+                    s.kbit as f64 / 1000.0,
+                    s.ping_ms,
+                    self.session.link
+                );
                 ui.add(egui::Label::new(muted(text).size(12.5)).truncate());
             });
         });
@@ -203,33 +262,38 @@ impl Remote {
     fn files_panel(&mut self, ui: &mut egui::Ui) {
         let mut go: Option<String> = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("File remoti").font(theme::semibold(16.0)));
+            ui.label(RichText::new(t("File remoti")).font(theme::semibold(16.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_button(ui, icon::CLOSE, "Chiudi").clicked() {
+                if theme::icon_button(ui, icon::CLOSE, t("Chiudi")).clicked() {
                     self.files.open = false;
                 }
-                if theme::icon_button(ui, icon::REFRESH, "Aggiorna").clicked() {
+                if theme::icon_button(ui, icon::REFRESH, t("Aggiorna")).clicked() {
                     go = Some(self.files.path.clone());
                 }
                 if !self.files.path.is_empty()
-                    && theme::icon_button(ui, icon::UP, "Cartella superiore").clicked()
+                    && theme::icon_button(ui, icon::UP, t("Cartella superiore")).clicked()
                 {
                     go = Some(parent(&self.files.path));
                 }
             });
         });
-        let place = if self.files.path.is_empty() { "Dischi" } else { &self.files.path };
+        let place = if self.files.path.is_empty() { t("Dischi") } else { &self.files.path };
         ui.add(egui::Label::new(muted(place).size(12.5)).truncate());
         if !self.files.error.is_empty() {
             ui.add(
-                egui::Label::new(RichText::new(&self.files.error).color(Color32::from_rgb(255, 128, 122)))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(super::i18n::dynamic(&self.files.error))
+                        .color(Color32::from_rgb(255, 128, 122)),
+                )
+                .wrap(),
             );
         }
         if self.files.loading {
             ui.spinner();
         }
-        ui.label(muted("Clicca un file per scaricarlo, trascinane uno sulla finestra per inviarlo.").small());
+        ui.label(
+            muted(t("Clicca un file per scaricarlo, trascinane uno sulla finestra per inviarlo.")).small(),
+        );
         ui.separator();
         ui.spacing_mut().item_spacing.y = 0.0;
         let count = self.files.entries.len();
@@ -254,6 +318,12 @@ impl Remote {
                 line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !e.dir {
                         ui.label(muted(theme::size(e.size)).size(12.0));
+                    } else if row.hovered() || ui.rect_contains_pointer(rect) {
+                        let get = egui::Button::new(RichText::new(icon::DOWNLOAD).font(theme::icons(13.0)))
+                            .frame(false);
+                        if ui.add(get).on_hover_text("Scarica la cartella").clicked() {
+                            self.session.send(Msg::GetFolder(join(&self.files.path, &e.name)));
+                        }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(&e.name).truncate());
@@ -276,6 +346,12 @@ impl Remote {
 
     fn screen(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if self.waiting {
+            ui.centered_and_justified(|ui| {
+                ui.label(muted(t("In attesa che l'utente del PC remoto accetti la connessione…")));
+            });
+            return;
+        }
         let Some(t) = &self.texture else {
             ui.centered_and_justified(|ui| ui.spinner());
             return;
@@ -399,9 +475,9 @@ impl Remote {
         let progress = self.session.progress.lock().unwrap().clone();
         let dropping = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let text = match &self.notice {
-            _ if dropping => "Rilascia per inviare al PC remoto".to_string(),
-            Some((t, _)) => t.clone(),
-            None if !progress.is_empty() => progress,
+            _ if dropping => t("Rilascia per inviare al PC remoto").to_string(),
+            Some((text, _)) => super::i18n::dynamic(text),
+            None if !progress.is_empty() => super::i18n::dynamic(&progress),
             None => return,
         };
         egui::Area::new("messaggio".into())
@@ -471,7 +547,17 @@ impl App {
             egui::TopBottomPanel::top("barra").frame(bar_frame()).show(ctx, |ui| r.toolbar(ui)).inner
         };
         if close {
-            end = Some(("Sessione terminata".into(), false));
+            end = Some((t("Sessione terminata").into(), false));
+        }
+        if r.chat_open {
+            let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(12);
+            egui::SidePanel::right("chat").default_width(280.0).frame(frame).show(ctx, |ui| {
+                ui.label(RichText::new(t("Chat")).font(theme::semibold(16.0)));
+                if let Some(text) = super::chat::panel(ui, &r.chat, &mut r.chat_draft) {
+                    r.session.send(Msg::Chat(text.clone()));
+                    r.chat.push((true, text));
+                }
+            });
         }
         if r.files.open {
             let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(16);

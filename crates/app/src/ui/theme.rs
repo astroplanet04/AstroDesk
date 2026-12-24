@@ -259,7 +259,7 @@ pub fn status(ui: &mut egui::Ui, ok: bool, text: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 3.5, if ok { OK } else { MUTED });
-        ui.add(egui::Label::new(muted(text).size(12.5)).wrap());
+        ui.add(egui::Label::new(muted(super::i18n::dynamic(text)).size(12.5)).wrap());
     });
 }
 
@@ -285,10 +285,10 @@ pub fn size(bytes: u64) -> String {
 
 pub fn ago(seconds: u64) -> String {
     match seconds {
-        0..=59 => "adesso".into(),
-        60..=3599 => format!("{} min fa", seconds / 60),
-        3600..=86399 => format!("{} h fa", seconds / 3600),
-        86400..=172799 => "ieri".into(),
-        _ => format!("{} giorni fa", seconds / 86400),
+        0..=59 => super::i18n::t("adesso").into(),
+        60..=3599 => super::i18n::fill("{} min fa", &[&(seconds / 60)]),
+        3600..=86399 => super::i18n::fill("{} h fa", &[&(seconds / 3600)]),
+        86400..=172799 => super::i18n::t("ieri").into(),
+        _ => super::i18n::fill("{} giorni fa", &[&(seconds / 86400)]),
     }
 }
