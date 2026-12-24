@@ -7,6 +7,8 @@ use rayon::prelude::*;
 #[cfg(not(windows))]
 mod other;
 #[cfg(windows)]
+mod dxgi;
+#[cfg(windows)]
 mod windows;
 #[cfg(not(windows))]
 pub use other::*;
