@@ -44,8 +44,12 @@ jobs:
       - uses: actions/upload-artifact@v5
         with: { name: linux, path: dist }
   macos:
+    # I server macOS di GitHub a volte tardano: la release esce comunque e il Mac si aggiunge dopo
+    needs: publish
     runs-on: macos-15
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
@@ -70,10 +74,15 @@ jobs:
           codesign --force --deep -s - pkg/AstroDesk.app
           codesign -s - --force dist/astro-relay-macos
           ditto -c -k --keepParent pkg/AstroDesk.app dist/AstroDesk-macos-universal.zip
-      - uses: actions/upload-artifact@v5
-        with: { name: macos, path: dist }
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS.txt -D sums
+          (cd dist && shasum -a 256 * >> ../sums/SHA256SUMS.txt)
+          gh release upload "$GITHUB_REF_NAME" dist/* sums/SHA256SUMS.txt --clobber
   publish:
-    needs: [windows, linux, macos]
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
