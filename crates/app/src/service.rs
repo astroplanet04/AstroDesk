@@ -767,6 +767,10 @@ pub enum IpcRequest {
     Chat {
         text: String,
     },
+    /// codice di risposta incollato nell'interfaccia
+    InviteReply {
+        code: String,
+    },
 }
 
 /// Le impostazioni dell'interfaccia che valgono anche per l'host del servizio.
@@ -802,6 +806,13 @@ pub enum IpcEvent {
         remote_name: String,
         #[serde(default)]
         chat: Vec<(bool, String)>,
+        /// stato della rete P2P e codice di invito
+        #[serde(default)]
+        wan: String,
+        #[serde(default)]
+        wan_ok: bool,
+        #[serde(default)]
+        invite: String,
     },
     AskApproval {
         id: u64,
@@ -1139,6 +1150,9 @@ mod tests {
             approval: None,
             remote_name: String::new(),
             chat: Vec::new(),
+            wan: "Online con l'ID (rete P2P)".into(),
+            wan_ok: true,
+            invite: "AD1-ABCDE".into(),
         }
     }
 

@@ -3,9 +3,11 @@
 ```mermaid
 flowchart LR
     V[Viewer] -- "direct, TCP 21118" --> H[Host]
-    V -- "TCP 21117" --> R[Relay]
-    H -- "TCP 21117" --> R
-    V -. "P2P, QUIC over UDP" .- H
+    V -. "P2P, QUIC over UDP 21118" .- H
+    V -. "lookup + inbox" .-> D[(BitTorrent DHT)]
+    H -. "announce + inbox poll" .-> D
+    V -- "optional, TCP 21117" --> R[Relay]
+    H -- "optional, TCP 21117" --> R
 ```
 
 Every copy of the app is both a host (can be controlled) and a viewer (can control).
@@ -28,6 +30,33 @@ certificate: confidentiality still comes from the AstroDesk handshake on top). E
 TCP with its result; only if both succeeded does the session move to QUIC, otherwise it continues on the relay
 connection. The attempt lasts at most 4 seconds. Symmetric NAT on both sides, blocked UDP or mixed IPv4/IPv6 stay on
 the relay. The host can switch P2P off (`p2p` in the config), in which case it does not send the `sid`.
+
+## Connecting without a relay
+
+Since 1.4 a PC can be reached by ID with no server of ours (`wan.rs`, `dht.rs`). The host keeps one UDP socket, on
+port 21118 when free, shared by three kinds of datagrams told apart by the first byte: our control packets (`0x00`),
+DHT messages (bencoded dictionaries) and QUIC (everything else). A QUIC endpoint on that socket accepts viewers at any
+time; the viewer writes `ADSKWAN1` on the stream and then the usual handshake follows.
+
+1. **Announce.** The host joins the BitTorrent mainline DHT as a read-only node (BEP 5, BEP 43) and announces itself
+   every 10 minutes under `SHA-256("astrodesk/host/v1/" + id)[..20]` with `implied_port`, so the DHT stores the port
+   its NAT opened. With UPnP it also announces the mapped port.
+2. **Inbox.** The viewer looks up that key, and announces itself under an inbox key derived from the ID and the
+   current 10-minute window. The host polls the current and previous inbox every 3 seconds.
+3. **Punching.** Each side sends small control packets (`0x00 "ADSK" role id`) to every address it learned. The host
+   answers a viewer packet carrying its ID, which also opens its NAT. The viewer opens QUIC towards the first address
+   that answered.
+4. **Local network.** The viewer also broadcasts its packet to port 21118, so a PC on the same network answers in
+   milliseconds even when the router cannot loop packets back to its own public address.
+5. **Invite codes.** `AD1-…` carries the ID and the host's addresses (DHT-observed public address, UPnP mapping, LAN
+   and global IPv6); `AR1-…` carries the viewer's. Both are base32 with a checksum. Pasting the reply makes the host
+   knock towards the viewer for 30 seconds, which covers NATs that only accept packets from addresses already contacted.
+
+Anyone who knows the ID can see the host's public IP in the DHT, and some DHT nodes return random addresses: the host
+knocks each address at most once every 30 seconds. Connections still need the password, and the five-attempt lockout
+applies as on every other path. When both PCs sit behind symmetric or carrier-grade NAT nothing direct works; the viewer
+then reports it and a relay is the remaining option. If a relay is configured the viewer tries it first and falls back
+to the DHT when the relay does not know the ID.
 
 ## Handshake
 
@@ -106,6 +135,9 @@ If it is newer than the running version and the user has not hidden that exact v
 | `app/src/video.rs` | H.264 encoder and decoder |
 | `app/src/audio.rs` | Audio capture, ADPCM, playback |
 | `app/src/p2p.rs` | UDP hole punching and QUIC streams |
+| `app/src/wan.rs` | Connecting by ID without a relay: shared socket, discovery, invite codes |
+| `app/src/dht.rs` | Minimal BitTorrent DHT client and bencode |
+| `app/src/upnp.rs` | UPnP port mapping on the router |
 | `app/src/service.rs` | Windows service, agent process, named pipe |
 | `app/src/agent.rs` | Agent host and the window's link to it |
 | `app/src/input/` | Input injection and keyboard hook |

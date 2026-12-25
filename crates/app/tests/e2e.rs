@@ -315,3 +315,52 @@ fn nomi_dei_file_resi_sicuri() {
     assert!(dir.join("evil (2).exe").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Senza relay: l'host si fa trovare in rete locale (broadcast sulla porta fissa) e con il codice
+/// di invito. Stesso PC, quindi niente DHT: quella si prova a parte, con internet.
+#[test]
+fn id_e_invito_senza_relay() {
+    astrodesk::capture::dpi_aware();
+    let dir = std::env::temp_dir().join(format!("astrodesk-test-{}", astrodesk::config::new_id()));
+    let config = Config {
+        relay: String::new(),
+        ask_approval: false,
+        // la porta TCP fissa potrebbe essere di un AstroDesk acceso: qui serve solo quella UDP
+        direct: false,
+        direct_port: astro_protocol::DIRECT_PORT,
+        p2p: true,
+        ..Config::default()
+    };
+    let id = config.id.clone();
+    let host = Host::new(config, dir.clone(), Box::new(|| {}));
+    host.start();
+    let invite =
+        wait("codice di invito", || Some(host.invite.lock().unwrap().clone()).filter(|c| !c.is_empty()));
+    assert!(astrodesk::wan::parse_invite(&invite).is_some_and(|i| i.id == id));
+
+    // Con l'ID: il viewer trova l'host in broadcast
+    let password = host.temp_password.lock().unwrap().clone();
+    let s = connect(&id, &password, "").expect("connessione con l'ID senza relay");
+    assert_eq!(s.link, "P2P");
+    let (w, h, area) = first_frame(&s);
+    assert!(w > 0 && h > 0 && area > 0);
+    drop(s);
+    wait("fine sessione", || host.active_session().is_none().then_some(()));
+
+    // Con il codice di invito; la password è cambiata dopo la sessione
+    let password = wait("nuova password", || {
+        Some(host.temp_password.lock().unwrap().clone()).filter(|p| *p != password)
+    });
+    let s = connect(&invite, &password, "").expect("connessione con il codice di invito");
+    assert_eq!(s.link, "P2P");
+    first_frame(&s);
+    drop(s);
+    wait("fine sessione", || host.active_session().is_none().then_some(()));
+
+    // Password sbagliata: QUIC si apre ma SPAKE2 respinge
+    assert!(failure(connect(&id, "sbagliata", "")).contains("Password errata"));
+    // Codice rovinato
+    let broken = format!("{}X", &invite[..invite.len() - 2]);
+    assert!(connect(&broken, &password, "").is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}

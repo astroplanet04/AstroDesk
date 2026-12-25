@@ -35,6 +35,10 @@ pub struct App {
     last_password: String,
     relay_edit: String,
     fixed_edit: String,
+    /// finestra del codice di invito aperta
+    invite_open: bool,
+    reply_edit: String,
+    reply_message: Option<(String, bool)>,
     /// testo e true se è un errore
     message: Option<(String, bool)>,
     /// indirizzo in corso e risultato in arrivo
@@ -91,6 +95,9 @@ impl App {
             last_password: String::new(),
             relay_edit,
             fixed_edit,
+            invite_open: false,
+            reply_edit: String::new(),
+            reply_message: None,
             message: None,
             connecting: None,
             remote: None,
@@ -138,6 +145,13 @@ impl App {
             Ok(session) => {
                 input::keyboard_sink(session.key_sender());
                 self.password.clear();
+                // un codice di invito vale una volta: non finisce nei recenti
+                if crate::wan::is_invite(&target) {
+                    self.target.clear();
+                    self.last_password.clear();
+                    self.remote = Some(session::Remote::new(session, t("Codice di invito").into()));
+                    return;
+                }
                 let mut c = self.host.config.lock().unwrap();
                 let saved = self.save_password.then_some(self.last_password.as_str());
                 c.remember(&target, saved);
@@ -296,6 +310,7 @@ impl eframe::App for App {
             self.settings(ctx);
         } else {
             self.home(ctx);
+            self.invite_dialog(ctx);
         }
     }
 }

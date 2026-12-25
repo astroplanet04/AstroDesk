@@ -78,7 +78,7 @@ impl App {
 
     fn settings_content(&mut self, ui: &mut egui::Ui) {
         section(ui, t("Connessione"));
-        ui.label(muted(t("Server relay, per collegarsi da internet con l'ID")));
+        ui.label(muted(t("Server relay (facoltativo): se impostato si prova prima della rete P2P")));
         theme::field(ui, &mut self.relay_edit, "relay.tuodominio.it", false, 420.0);
         ui.label(muted(t("Password fissa, per entrare quando non c'è nessuno (almeno 8 caratteri)")));
         theme::field(ui, &mut self.fixed_edit, t("Disattivata"), true, 420.0);
@@ -120,7 +120,7 @@ impl App {
             ui,
             &mut c.p2p,
             t("Collegamento diretto P2P"),
-            t("Salta il relay per andare più veloce, ma l'altro PC vede il tuo IP pubblico"),
+            t("Serve per usare l'ID senza relay. L'altro PC vede il tuo IP pubblico"),
         );
 
         changed |= theme::switch(

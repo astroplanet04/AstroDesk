@@ -1,8 +1,8 @@
 //! Lato di chi controlla: connessione, ricezione video, invio comandi e file.
 
 use crate::net::{dial, my_hello, with_port};
-use crate::p2p;
 use crate::transfer::{send_file, send_folder, Receiver};
+use crate::{p2p, wan};
 use astro_protocol::*;
 use std::io;
 use std::path::PathBuf;
@@ -72,32 +72,59 @@ pub fn parse_id(target: &str) -> Option<String> {
 }
 
 fn open(target: &str, password: &str, relay: &str) -> io::Result<(SecureWriter, SecureReader)> {
-    let stream = match parse_id(target) {
-        Some(id) => {
-            if relay.trim().is_empty() {
-                return Err(io::Error::other("Per usare l'ID configura prima il relay"));
-            }
-            let mut s = dial(&with_port(relay, RELAY_PORT))?;
-            s.set_read_timeout(Some(Duration::from_secs(15)))?;
-            write_line(&mut s, &format!("CONNECT {id}"))?;
-            let reply = read_line(&mut s)?;
-            // "OK" oppure "OK <sid>" (il sid serve al collegamento diretto p2p)
-            if reply != "OK" && !reply.starts_with("OK ") {
-                return Err(io::Error::other(reply.trim_start_matches("ERR ").to_string()));
-            }
-            let _ = s.set_nodelay(true);
-            // Relay nuovo: prova la via diretta, altrimenti si resta sul relay
-            if let Some(sid) = reply.strip_prefix("OK ") {
-                if let Some(direct) = p2p::upgrade(&s, Some(sid), p2p::Role::Viewer, p2p::PUNCH_TIMEOUT)? {
-                    return handshake_viewer(direct, password.trim());
-                }
-            }
-            s
-        }
-        None => dial(&with_port(target, DIRECT_PORT))?,
+    let password = password.trim();
+    if let Some(invite) = wan::parse_invite(target) {
+        return handshake_viewer(wan::dial_invite(&invite, wan::INVITE_TIMEOUT)?, password);
+    }
+    if wan::is_invite(target) {
+        return Err(io::Error::other("Codice di invito non valido: copialo di nuovo per intero"));
+    }
+    let Some(id) = parse_id(target) else {
+        let stream = dial(&with_port(target, DIRECT_PORT))?;
+        let _ = stream.set_nodelay(true);
+        return handshake_viewer(stream, password);
     };
-    let _ = stream.set_nodelay(true);
-    handshake_viewer(stream, password.trim())
+    // Relay facoltativo: se c'è si prova per primo, se non trova il PC si passa alla rete P2P
+    let mut relay_error = None;
+    if !relay.trim().is_empty() {
+        match via_relay(&id, relay) {
+            Ok(Link::Relay(s)) => return handshake_viewer(s, password),
+            Ok(Link::Direct(s)) => return handshake_viewer(s, password),
+            Err(e) => relay_error = Some(e),
+        }
+    }
+    match wan::dial_id(&id, wan::DIAL_TIMEOUT) {
+        Ok(direct) => handshake_viewer(direct, password),
+        Err(e) => Err(match relay_error {
+            Some(r) => io::Error::other(format!("{e} (relay: {r})")),
+            None => e,
+        }),
+    }
+}
+
+enum Link {
+    Relay(std::net::TcpStream),
+    Direct(p2p::P2pStream),
+}
+
+/// Unione tramite relay, con il tentativo di passare alla via diretta. Si ferma prima dell'handshake.
+fn via_relay(id: &str, relay: &str) -> io::Result<Link> {
+    let mut s = dial(&with_port(relay, RELAY_PORT))?;
+    s.set_read_timeout(Some(Duration::from_secs(15)))?;
+    write_line(&mut s, &format!("CONNECT {id}"))?;
+    let reply = read_line(&mut s)?;
+    // "OK" oppure "OK <sid>" (il sid serve al collegamento diretto p2p)
+    if reply != "OK" && !reply.starts_with("OK ") {
+        return Err(io::Error::other(reply.trim_start_matches("ERR ").to_string()));
+    }
+    let _ = s.set_nodelay(true);
+    // Relay nuovo: prova la via diretta, altrimenti si resta sul relay
+    if let Some(sid) = reply.strip_prefix("OK ") {
+        if let Some(direct) = p2p::upgrade(&s, Some(sid), p2p::Role::Viewer, p2p::PUNCH_TIMEOUT)? {
+            return Ok(Link::Direct(direct));
+        }
+    }
+    Ok(Link::Relay(s))
 }
 
 fn decode(tile: &Tile, width: usize, height: usize) -> Option<Patch> {

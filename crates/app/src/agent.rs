@@ -70,6 +70,9 @@ fn status(host: &Host) -> IpcEvent {
         approval: host.pending_request(),
         remote_name: host.remote.lock().unwrap().as_ref().map(|h| h.name.clone()).unwrap_or_default(),
         chat,
+        wan: host.wan_status.lock().unwrap().clone(),
+        wan_ok: host.wan_ok.load(Ordering::SeqCst),
+        invite: host.invite.lock().unwrap().clone(),
     }
 }
 
@@ -110,6 +113,10 @@ fn handle(host: &Arc<Host>, request: IpcRequest) -> Option<IpcEvent> {
         }
         IpcRequest::Chat { text } => {
             host.send_chat(&text);
+            None
+        }
+        IpcRequest::InviteReply { code } => {
+            let _ = host.invite_reply(&code);
             None
         }
     }
@@ -179,6 +186,7 @@ pub fn link(host: Arc<Host>, wake: impl Fn() + Send + 'static) {
                     AgentCmd::Kick => IpcRequest::Kick,
                     AgentCmd::NewPassword => IpcRequest::NewPassword,
                     AgentCmd::Chat(text) => IpcRequest::Chat { text },
+                    AgentCmd::Reply(code) => IpcRequest::InviteReply { code },
                 };
                 c.send(request);
             }
@@ -202,7 +210,22 @@ fn apply(host: &Host, event: IpcEvent) -> bool {
             host.set_pending_request(Some((id, who)));
             true
         }
-        IpcEvent::Status { id, password, relay, controlled_by, relay_ok, approval, remote_name, chat } => {
+        IpcEvent::Status {
+            id,
+            password,
+            relay,
+            controlled_by,
+            relay_ok,
+            approval,
+            remote_name,
+            chat,
+            wan,
+            wan_ok,
+            invite,
+        } => {
+            host.wan_ok.store(wan_ok, Ordering::SeqCst);
+            let wan_changed = std::mem::replace(&mut *host.wan_status.lock().unwrap(), wan.clone()) != wan
+                || std::mem::replace(&mut *host.invite.lock().unwrap(), invite.clone()) != invite;
             let before = (
                 host.temp_password.lock().unwrap().clone(),
                 host.relay_status.lock().unwrap().clone(),
@@ -235,7 +258,7 @@ fn apply(host: &Host, event: IpcEvent) -> bool {
                 host.active_session().map(|s| s.0),
                 host.chat.lock().unwrap().len(),
             );
-            before != after
+            before != after || wan_changed
         }
     }
 }

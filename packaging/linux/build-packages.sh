@@ -59,9 +59,9 @@ Recommends: libvulkan1, mesa-vulkan-drivers, xdg-desktop-portal
 Section: net
 Priority: optional
 Homepage: https://github.com/astroplanet04/AstroDesk
-Description: Remote desktop with a self-hosted relay
+Description: Remote desktop with no server to run
  See and control another computer running Windows, macOS or Linux,
- over the local network or through your own relay server.
+ on the local network or from anywhere with an ID (optional own relay).
 EOF
 dpkg-deb --root-owner-group --build "$deb" "$out/AstroDesk-linux-amd64.deb"
 

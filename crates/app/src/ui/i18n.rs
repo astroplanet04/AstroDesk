@@ -119,6 +119,7 @@ fn fill_en(template: &str, args: &[&dyn std::fmt::Display]) -> String {
 }
 
 const PREFIXES: &[(&str, &str)] = &[
+    ("Rete P2P non disponibile: ", "P2P network not available: "),
     ("Servizio non modificato: ", "Service not changed: "),
     ("Download fallito: ", "Download failed: "),
     ("Invio fallito: ", "Upload failed: "),
@@ -323,6 +324,54 @@ const TEXTS: &[(&str, &str)] = &[
     ("sessione chiusa", "session closed"),
     ("il file scaricato non corrisponde al checksum", "the downloaded file does not match the checksum"),
     ("si possono inviare solo file, non cartelle", "only files can be sent"),
+    // rete P2P senza relay e codici di invito
+    ("Codice di invito", "Invite code"),
+    (
+        "Per chi non riesce a collegarsi con l'ID. Mandalo insieme alla password.",
+        "For someone who can't connect with the ID. Send it together with the password.",
+    ),
+    ("Copia codice", "Copy code"),
+    ("Codice di risposta (se te lo mandano)", "Reply code (if you receive one)"),
+    ("Usa", "Use"),
+    ("Apertura verso l'altro PC per 30 secondi", "Opening towards the other computer for 30 seconds"),
+    ("Codice di risposta non valido", "Invalid reply code"),
+    ("Collegamento P2P non attivo", "P2P connection not active"),
+    ("ID, indirizzo IP o codice di invito", "ID, IP address or invite code"),
+    (
+        "Se non si collega entro pochi secondi, manda questo codice di risposta all'altro PC: va incollato sotto il suo codice di invito.",
+        "If it doesn't connect within a few seconds, send this reply code to the other computer: it goes under its invite code.",
+    ),
+    (
+        "Server relay (facoltativo): se impostato si prova prima della rete P2P",
+        "Relay server (optional): if set, it is tried before the P2P network",
+    ),
+    (
+        "Serve per usare l'ID senza relay. L'altro PC vede il tuo IP pubblico",
+        "Needed to use the ID without a relay. The other computer sees your public IP",
+    ),
+    ("Ricerca della rete P2P", "Looking for the P2P network"),
+    ("Online con l'ID (rete P2P)", "Online with the ID (P2P network)"),
+    ("Rete P2P non raggiungibile, nuovo tentativo a breve", "P2P network unreachable, retrying soon"),
+    ("Annuncio sulla rete P2P non riuscito, nuovo tentativo", "Announcement on the P2P network failed, retrying"),
+    (
+        "Collegamento P2P disattivato: l'ID funziona solo con un relay",
+        "P2P connection off: the ID only works with a relay",
+    ),
+    ("Codice di invito non valido: copialo di nuovo per intero", "Invalid invite code: copy it again in full"),
+    (
+        "Nessuna risposta dall'altro PC: manda il codice di risposta e assicurati che lo incolli",
+        "No answer from the other computer: send the reply code and make sure they paste it",
+    ),
+    (
+        "PC trovato, ma le due reti bloccano il collegamento diretto: prova con un codice di invito o un relay",
+        "Computer found, but the two networks block a direct connection: try an invite code or a relay",
+    ),
+    (
+        "PC non raggiungibile (spento, offline, ID errato o P2P disattivato)",
+        "Computer unreachable (off, offline, wrong ID or P2P disabled)",
+    ),
+    ("ID non valido", "Invalid ID"),
+    ("Annulla", "Cancel"),
 ];
 
 #[cfg(test)]

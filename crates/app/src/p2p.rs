@@ -48,7 +48,7 @@ pub enum Role {
     Viewer,
 }
 
-fn runtime() -> io::Result<&'static Runtime> {
+pub(crate) fn runtime() -> io::Result<&'static Runtime> {
     static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -186,7 +186,7 @@ async fn receive<'a>(socket: &UdpSocket, buf: &'a mut [u8]) -> (&'a [u8], Socket
 }
 
 /// Pacchetto che apre il NAT. Il primo byte a zero non è QUIC valido, quindi quinn lo scarta.
-fn hole(sid: &str, role: Role) -> Vec<u8> {
+pub(crate) fn hole(sid: &str, role: Role) -> Vec<u8> {
     let mut p = vec![0, b'A', b'D', b'S', b'K', if role == Role::Host { b'h' } else { b'v' }];
     p.extend_from_slice(sid.as_bytes());
     p
@@ -305,7 +305,7 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
 }
 
-fn server_config() -> io::Result<quinn::ServerConfig> {
+pub(crate) fn server_config() -> io::Result<quinn::ServerConfig> {
     let made = rcgen::generate_simple_self_signed(vec!["astrodesk".into()]).map_err(io::Error::other)?;
     let key = PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
     let tls = rustls::ServerConfig::builder_with_provider(provider())
@@ -320,7 +320,7 @@ fn server_config() -> io::Result<quinn::ServerConfig> {
     Ok(config)
 }
 
-fn client_config() -> io::Result<quinn::ClientConfig> {
+pub(crate) fn client_config() -> io::Result<quinn::ClientConfig> {
     let provider = provider();
     let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -445,7 +445,7 @@ impl Drop for Owner {
 pub struct P2pStream(Arc<Owner>);
 
 impl P2pStream {
-    fn new(connection: Connection, tx: SendStream, rx: RecvStream) -> Self {
+    pub(crate) fn new(connection: Connection, tx: SendStream, rx: RecvStream) -> Self {
         Self(Arc::new(Owner(Arc::new(Inner {
             connection,
             tx: AsyncMutex::new(tx),

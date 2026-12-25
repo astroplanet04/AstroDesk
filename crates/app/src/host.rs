@@ -1,12 +1,12 @@
-//! Lato controllato: registrazione al relay, ascolto diretto e sessione.
+//! Lato controllato: presenza sulla rete P2P (DHT), relay facoltativo, ascolto diretto e sessione.
 
 use crate::capture::{self, Grabber};
 use crate::config::{new_id, new_password, Config};
 use crate::input::Injector;
 pub use crate::net::{dial, my_hello, with_port};
-use crate::p2p;
 use crate::transfer::{list_dir, send_file, send_folder, Receiver};
 use crate::video::Encoder;
+use crate::{p2p, wan};
 use astro_protocol::*;
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -28,6 +28,12 @@ pub struct Host {
     pub direct_status: Mutex<String>,
     pub relay_ok: AtomicBool,
     pub direct_ok: AtomicBool,
+    /// raggiungibilità con l'ID senza relay (DHT, rete locale, codici di invito)
+    pub wan_status: Mutex<String>,
+    pub wan_ok: AtomicBool,
+    /// codice di invito attuale (vuoto finché non si conosce nessun indirizzo)
+    pub invite: Mutex<String>,
+    beacon: Mutex<Option<wan::Beacon>>,
     /// Sessione attiva: descrizione e socket per poterla chiudere
     session: Mutex<Option<ActiveSession>>,
     failures: Mutex<(u32, Instant)>,
@@ -71,6 +77,8 @@ pub enum AgentCmd {
     Kick,
     NewPassword,
     Chat(String),
+    /// codice di risposta di chi si collega con un invito
+    Reply(String),
 }
 
 impl Host {
@@ -82,6 +90,10 @@ impl Host {
             direct_status: Mutex::new(String::new()),
             relay_ok: AtomicBool::new(false),
             direct_ok: AtomicBool::new(false),
+            wan_status: Mutex::new(String::new()),
+            wan_ok: AtomicBool::new(false),
+            invite: Mutex::new(String::new()),
+            beacon: Mutex::new(None),
             session: Mutex::new(None),
             failures: Mutex::new((0, Instant::now())),
             handshakes: AtomicUsize::new(0),
@@ -105,6 +117,90 @@ impl Host {
         thread::spawn(move || me.relay_loop());
         let me = self.clone();
         thread::spawn(move || me.direct_loop());
+        let me = Arc::downgrade(self);
+        thread::spawn(move || Host::wan_loop(me));
+    }
+
+    /// Tiene acceso il beacon P2P finché serve: senza servizio, con il P2P permesso e con l'ID
+    /// attuale. Lo rifà se cambiano ID o porta, o se la porta giusta torna libera.
+    fn wan_loop(me: std::sync::Weak<Host>) {
+        let mut tried = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let Some(host) = me.upgrade() else { return };
+            if host.standby.load(Ordering::SeqCst) {
+                // stato e codice arrivano dal servizio
+                *host.beacon.lock().unwrap() = None;
+                continue;
+            }
+            let (wanted, id, port) = {
+                let c = host.config.lock().unwrap();
+                (c.p2p, c.id.clone(), c.direct_port)
+            };
+            let mut beacon = host.beacon.lock().unwrap();
+            if !wanted {
+                *beacon = None;
+                drop(beacon);
+                host.set_wan(false, "Collegamento P2P disattivato: l'ID funziona solo con un relay", "");
+                continue;
+            }
+            // Sulla porta di riserva la rete locale non ci trova: si torna su quella giusta appena
+            // si libera (per esempio quando la finestra cede il posto al servizio)
+            let free = || std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok();
+            let stale = beacon.as_ref().is_some_and(|b| {
+                b.id != id || (b.port != port && tried.elapsed() > Duration::from_secs(30) && free())
+            });
+            if stale {
+                *beacon = None;
+            }
+            if beacon.is_none() {
+                tried = Instant::now();
+                let weak = me.clone();
+                let on_stream: wan::OnStream = Arc::new(move |stream: p2p::P2pStream| {
+                    if let Some(h) = weak.upgrade() {
+                        let who = stream.peer_addr().ip().to_canonical().to_string();
+                        h.incoming(stream, who);
+                    }
+                });
+                match wan::Beacon::start(&id, port, true, on_stream) {
+                    Ok(b) => *beacon = Some(b),
+                    Err(e) => {
+                        drop(beacon);
+                        host.set_wan(false, &format!("Rete P2P non disponibile: {e}"), "");
+                        thread::sleep(Duration::from_secs(5));
+                        continue;
+                    }
+                }
+            }
+            let status = beacon.as_ref().map(|b| b.status()).unwrap_or_default();
+            drop(beacon);
+            host.set_wan(status.online, &status.text, &status.invite);
+        }
+    }
+
+    fn set_wan(&self, ok: bool, text: &str, invite: &str) {
+        self.wan_ok.store(ok, Ordering::SeqCst);
+        let a = std::mem::replace(&mut *self.wan_status.lock().unwrap(), text.to_string()) != text;
+        let b = std::mem::replace(&mut *self.invite.lock().unwrap(), invite.to_string()) != invite;
+        if a || b {
+            (self.on_change)();
+        }
+    }
+
+    /// Codice di risposta incollato dall'utente: si bussa verso chi sta provando a entrare.
+    pub fn invite_reply(&self, code: &str) -> Result<(), String> {
+        let addrs = wan::parse_reply(code).ok_or("Codice di risposta non valido")?;
+        if self.standby.load(Ordering::SeqCst) {
+            self.forward_cmd(AgentCmd::Reply(code.trim().to_string()));
+            return Ok(());
+        }
+        match self.beacon.lock().unwrap().as_ref() {
+            Some(b) => {
+                b.add_reply(&addrs);
+                Ok(())
+            }
+            None => Err("Collegamento P2P non attivo".into()),
+        }
     }
 
     /// Apre o chiude la porta diretta seguendo l'impostazione, senza riavvio.

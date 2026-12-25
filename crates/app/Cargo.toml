@@ -13,7 +13,7 @@ desktop = [
     "dep:arboard",
     "dep:enigo",
     "dep:jpeg-encoder",
-    "dep:sha2",
+    "dep:igd-next",
     "dep:tray-icon",
     "dep:windows",
     "dep:windows-service",
@@ -48,7 +48,11 @@ rand = "0.8"
 rayon = "1"
 jpeg-encoder = { version = "0.6", optional = true }
 zune-jpeg = "0.4"
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
+# incontro senza relay: socket IPv6 separati dall'IPv4
+socket2 = "0.6"
+# apertura della porta sul router (UPnP)
+igd-next = { version = "0.18", optional = true }
 # video H.264 (compila OpenH264 dai sorgenti, licenza BSD)
 openh264 = "0.9"
 # audio del PC remoto

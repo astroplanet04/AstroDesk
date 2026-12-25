@@ -7,6 +7,7 @@ pub mod audio;
 #[cfg(feature = "desktop")]
 pub mod capture;
 pub mod config;
+pub mod dht;
 #[cfg(feature = "desktop")]
 pub mod host;
 #[cfg(feature = "desktop")]
@@ -22,8 +23,11 @@ pub mod transfer;
 pub mod ui;
 #[cfg(feature = "desktop")]
 pub mod update;
+#[cfg(feature = "desktop")]
+pub mod upnp;
 pub mod video;
 pub mod viewer;
+pub mod wan;
 
 /// Senza `desktop` restano solo le tabelle dei tasti.
 #[cfg(not(feature = "desktop"))]

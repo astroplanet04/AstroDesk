@@ -1,5 +1,9 @@
 # Running a relay
 
+A relay is optional: since 1.4 PCs find each other by ID through the public BitTorrent DHT and connect directly (see
+[ARCHITECTURE.md](ARCHITECTURE.md#connecting-without-a-relay)). Run one if some of your networks block direct links,
+for example when both sides are behind carrier-grade NAT, or if you do not want IDs looked up on the DHT.
+
 The relay connects two PCs by ID when they cannot reach each other directly. It forwards encrypted bytes and never sees
 passwords, screens or files. It does see IDs, IP addresses, timing and traffic volume.
 

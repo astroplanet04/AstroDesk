@@ -5,10 +5,14 @@ use super::theme::{self, icon, muted};
 use super::{App, Page};
 use crate::config::now;
 use crate::viewer::parse_id;
+use crate::wan;
 use eframe::egui::{self, RichText};
 use std::sync::atomic::Ordering;
 
 fn pretty(target: &str) -> String {
+    if wan::is_invite(target) {
+        return t("Codice di invito").to_string();
+    }
     match parse_id(target) {
         Some(id) => format!("{} {} {}", &id[..3], &id[3..6], &id[6..]),
         None => target.to_string(),
@@ -68,6 +72,8 @@ impl App {
             });
         });
         ui.label(muted(t("Cambia dopo ogni sessione.")).small());
+        ui.add_space(16.0);
+        self.invite_box(ui);
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             if theme::labeled_button(ui, icon::SETTINGS, t("Impostazioni")).clicked() {
@@ -81,19 +87,96 @@ impl App {
                 self.host.direct_ok.load(Ordering::SeqCst),
                 &self.host.direct_status.lock().unwrap(),
             );
-            theme::status(
-                ui,
-                self.host.relay_ok.load(Ordering::SeqCst),
-                &self.host.relay_status.lock().unwrap(),
-            );
+            // il relay è facoltativo: se non è impostato non c'è niente da dire
+            if !self.host.config.lock().unwrap().relay.trim().is_empty() {
+                theme::status(
+                    ui,
+                    self.host.relay_ok.load(Ordering::SeqCst),
+                    &self.host.relay_status.lock().unwrap(),
+                );
+            }
+            let wan = self.host.wan_status.lock().unwrap().clone();
+            if !wan.is_empty() {
+                theme::status(ui, self.host.wan_ok.load(Ordering::SeqCst), &wan);
+            }
         });
+    }
+
+    /// Collegamento al codice di invito di questo PC (si apre in una finestra).
+    fn invite_box(&mut self, ui: &mut egui::Ui) {
+        if self.host.invite.lock().unwrap().is_empty() {
+            return;
+        }
+        let link = ui.add(
+            egui::Label::new(RichText::new(t("Codice di invito")).color(theme::ACCENT).size(13.5))
+                .sense(egui::Sense::click()),
+        );
+        if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.invite_open = true;
+            self.reply_message = None;
+        }
+    }
+
+    /// Finestra con il codice di invito e il campo per il codice di risposta.
+    pub(super) fn invite_dialog(&mut self, ctx: &egui::Context) {
+        if !self.invite_open {
+            return;
+        }
+        let invite = self.host.invite.lock().unwrap().clone();
+        let modal = egui::Modal::new("invito".into()).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new(t("Codice di invito")).font(theme::semibold(19.0)));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(muted(t(
+                    "Per chi non riesce a collegarsi con l'ID. Mandalo insieme alla password.",
+                )))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            egui::Frame::new().fill(theme::RAISED).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(&invite).monospace().size(14.0)).wrap());
+            });
+            ui.add_space(6.0);
+            if theme::labeled_button(ui, icon::COPY, t("Copia codice")).clicked() {
+                ui.ctx().copy_text(invite.clone());
+            }
+            ui.add_space(14.0);
+            ui.label(muted(t("Codice di risposta (se te lo mandano)")));
+            let field = theme::field(ui, &mut self.reply_edit, "AR1-…", false, ui.available_width());
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ready = !self.reply_edit.trim().is_empty();
+                if theme::primary(ui, ready, t("Usa")).clicked() || (enter && ready) {
+                    self.reply_message = Some(match self.host.invite_reply(&self.reply_edit) {
+                        Ok(()) => {
+                            self.reply_edit.clear();
+                            (t("Apertura verso l'altro PC per 30 secondi").to_string(), false)
+                        }
+                        Err(e) => (e, true),
+                    });
+                }
+                if ui.button(t("Chiudi")).clicked() {
+                    self.invite_open = false;
+                }
+            });
+            if let Some((text, error)) = &self.reply_message {
+                let color = if *error { egui::Color32::from_rgb(255, 128, 122) } else { theme::MUTED };
+                ui.add(egui::Label::new(RichText::new(super::i18n::dynamic(text)).color(color)).wrap());
+            }
+        });
+        if modal.should_close() {
+            self.invite_open = false;
+        }
     }
 
     fn connect_form(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new(t("Controlla un PC")).font(theme::semibold(26.0)));
         ui.add_space(8.0);
         let width = ui.available_width();
-        ui.label(muted(t("ID o indirizzo IP")));
+        ui.label(muted(t("ID, indirizzo IP o codice di invito")));
         let target = theme::field(ui, &mut self.target, t("123 456 789 oppure 192.168.1.20"), false, width);
         ui.label(muted(t("Password")));
         let field = theme::field(ui, &mut self.password, "", true, width);
@@ -114,15 +197,30 @@ impl App {
             if busy {
                 ui.spinner();
                 ui.label(muted(t("Connessione in corso")));
+                // il tentativo finisce da solo; il risultato, se arriva, viene scartato
+                if ui.button(t("Annulla")).clicked() {
+                    self.connecting = None;
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
             } else if let Some((text, error)) = &self.message {
                 let color = if *error { egui::Color32::from_rgb(255, 128, 122) } else { theme::MUTED };
                 ui.add(egui::Label::new(RichText::new(super::i18n::dynamic(text)).color(color)).wrap());
-            } else if parse_id(&self.target).is_some() && self.host.config.lock().unwrap().relay.is_empty() {
-                ui.add(
-                    egui::Label::new(muted(t("Per usare l'ID imposta un relay nelle Impostazioni"))).wrap(),
-                );
             }
         });
+        // Con un invito l'altro PC potrebbe dover bussare verso di noi: gli serve questo codice
+        if let Some(reply) = wan::reply_code().filter(|_| busy) {
+            ui.add_space(10.0);
+            egui::Frame::new().fill(theme::SURFACE).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(muted(t(
+                    "Se non si collega entro pochi secondi, manda questo codice di risposta all'altro PC: va incollato sotto il suo codice di invito.",
+                )));
+                ui.add(egui::Label::new(RichText::new(&reply).monospace().size(13.0)).wrap());
+                if theme::labeled_button(ui, icon::COPY, t("Copia codice")).clicked() {
+                    ui.ctx().copy_text(reply.clone());
+                }
+            });
+        }
     }
 
     fn recents(&mut self, ui: &mut egui::Ui) {

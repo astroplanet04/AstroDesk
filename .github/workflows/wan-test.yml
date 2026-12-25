@@ -1,0 +1,25 @@
+# Prova temporanea: il runner si collega con l'ID a un PC che esegue `wan_probe host <id>`.
+name: WAN test
+
+on:
+  push:
+    branches: [wan-test]
+
+jobs:
+  viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: cargo build --locked -p astrodesk --no-default-features --example wan_probe
+      - name: Collegamento tramite DHT
+        env:
+          ADSK_DHT_DEBUG: "1"
+        run: |
+          for i in 1 2 3; do
+            ./target/debug/examples/wan_probe viewer 334657941 && exit 0
+            sleep 5
+          done
+          exit 1

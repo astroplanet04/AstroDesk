@@ -5,7 +5,7 @@ use crate::sistema::{self, Ingresso};
 use crate::tr;
 use astrodesk::ui::i18n::{dynamic, t};
 use astrodesk::ui::theme::{self, muted};
-use astrodesk::viewer::{parse_id, Session};
+use astrodesk::viewer::Session;
 use eframe::egui::{self, Key, RichText};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -265,7 +265,7 @@ impl App {
             };
         campo(
             ui,
-            t("ID o indirizzo IP"),
+            t("ID, indirizzo IP o codice di invito"),
             &mut self.salvato.destinazione,
             "123 456 789 / 192.168.1.20",
             false,
@@ -273,7 +273,7 @@ impl App {
         campo(ui, t("Password"), &mut self.password, "", !self.vedi_password);
         ui.checkbox(&mut self.vedi_password, tr("Mostra la password", "Show password"));
         ui.add_space(8.0);
-        let relay = tr("Server relay (serve per usare l'ID)", "Relay server (needed to use an ID)");
+        let relay = tr("Server relay (facoltativo)", "Relay server (optional)");
         campo(ui, relay, &mut self.salvato.relay, "relay.example.com", false);
         ui.add_space(8.0);
 
@@ -285,6 +285,18 @@ impl App {
                     self.in_corso = None;
                 }
             });
+            // Con un codice di invito l'altro PC potrebbe dover bussare verso il telefono
+            if let Some(risposta) = astrodesk::wan::reply_code() {
+                ui.add_space(8.0);
+                ui.label(muted(t(
+                    "Se non si collega entro pochi secondi, manda questo codice di risposta all'altro PC: va incollato sotto il suo codice di invito.",
+                )));
+                ui.add(egui::Label::new(RichText::new(&risposta).monospace()).wrap());
+                if ui.button(t("Copia codice")).clicked() {
+                    ui.ctx().copy_text(risposta.clone());
+                }
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
         } else {
             let pronto = !self.salvato.destinazione.trim().is_empty() && !self.password.trim().is_empty();
             let testo = RichText::new(t("Connetti")).font(theme::semibold(17.0));
@@ -295,12 +307,8 @@ impl App {
                 ui.add_enabled(pronto, pulsante.min_size([ui.available_width(), 50.0].into())).clicked();
             if pronto && (premuto || invio) {
                 self.salva();
-                if parse_id(&self.salvato.destinazione).is_some() && self.salvato.relay.trim().is_empty() {
-                    self.messaggio = Some(("Per usare l'ID configura prima il relay".into(), true));
-                } else {
-                    let (dove, password) = (self.salvato.destinazione.clone(), self.password.clone());
-                    self.connetti(&ctx, &dove, &password);
-                }
+                let (dove, password) = (self.salvato.destinazione.clone(), self.password.clone());
+                self.connetti(&ctx, &dove, &password);
             }
         }
         if let Some((testo, errore)) = &self.messaggio {
