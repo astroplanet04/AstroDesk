@@ -125,6 +125,20 @@ fn mouse_and_clipboard(s: &Session, w: i32, h: i32) {
 
 #[test]
 fn sessione_tramite_relay_e_diretta() {
+    #[cfg(windows)]
+    if std::env::var_os("CI").is_some() {
+        // Registra lo stack anche per le eccezioni native del processo di test.
+        unsafe extern "system" fn crash(_: *mut std::ffi::c_void) -> i32 {
+            eprintln!("Stack nativo: {}", std::backtrace::Backtrace::force_capture());
+            0
+        }
+        unsafe extern "system" {
+            fn SetUnhandledExceptionFilter(
+                filter: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+            ) -> usize;
+        }
+        unsafe { SetUnhandledExceptionFilter(crash) };
+    }
     let (host, relay, direct, dir) = start();
     let id = host.config.lock().unwrap().id.clone();
     let password = host.temp_password.lock().unwrap().clone();
