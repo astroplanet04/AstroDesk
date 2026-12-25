@@ -234,6 +234,7 @@ dependencies = [
 name = "astrodesk-android"
 version = "1.4.0"
 dependencies = [
+ "android-activity",
  "astro-protocol",
  "astrodesk",
  "eframe",

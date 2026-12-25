@@ -78,7 +78,7 @@ pub use android::*;
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
-    use eframe::egui_winit::winit::platform::android::activity::AndroidApp;
+    use android_activity::AndroidApp;
     use jni::objects::{JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jint};
     use jni::{JNIEnv, JavaVM};

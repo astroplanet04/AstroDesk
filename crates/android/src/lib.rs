@@ -18,7 +18,7 @@ fn tr(it: &'static str, en: &'static str) -> &'static str {
 
 #[cfg(target_os = "android")]
 #[no_mangle]
-fn android_main(android: eframe::egui_winit::winit::platform::android::activity::AndroidApp) {
+fn android_main(android: android_activity::AndroidApp) {
     use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
     use std::sync::Arc;
 

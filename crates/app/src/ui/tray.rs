@@ -1,6 +1,7 @@
 //! Icona nell'area di notifica (Windows e macOS): chiudendo la finestra AstroDesk resta
 //! attivo e raggiungibile; l'icona la riapre.
 
+#[cfg(any(windows, target_os = "macos"))]
 use super::i18n::t;
 use eframe::egui;
 
