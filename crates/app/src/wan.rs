@@ -30,7 +30,7 @@ use tokio::time::{interval, sleep, timeout, Instant};
 /// Prima cosa che il viewer scrive nel flusso QUIC: distingue AstroDesk da altro traffico.
 const WAN_TOKEN: &[u8] = b"ADSKWAN1";
 /// Tempo massimo per trovare l'host e aprire la via diretta.
-pub const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Con un invito c'è da mandare il codice di risposta e farlo incollare: serve più tempo.
 pub const INVITE_TIMEOUT: Duration = Duration::from_secs(120);
 const KNOCK_EVERY: Duration = Duration::from_millis(150);
@@ -38,7 +38,6 @@ const KNOCK_EVERY: Duration = Duration::from_millis(150);
 const KNOCK_BURST: u32 = 28;
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(10 * 60);
 const POLL_EVERY: Duration = Duration::from_secs(3);
-const REKNOCK: Duration = Duration::from_secs(30);
 /// Le caselle cambiano ogni 10 minuti: gli annunci vecchi spariscono da soli.
 const BUCKET: u64 = 600;
 const MAX_CANDIDATES: usize = 8;
@@ -757,9 +756,9 @@ async fn presence(ctx: Presence, seen: Arc<Mutex<Seen>>, status: Arc<Mutex<Beaco
     let mut announced: Option<(Instant, Option<SocketAddrV4>, Option<SocketAddrV4>)> = None;
     // nodi vicini a ciascuna casella, per controllarla con un solo giro di domande
     let mut boxes: HashMap<u64, Vec<(Node, Vec<u8>)>> = HashMap::new();
-    // Ultima raffica verso ciascun indirizzo della casella. Gli annunci restano lì per minuti e
-    // alcuni nodi aggiungono indirizzi a caso: si bussa a ognuno al massimo ogni 30 secondi.
-    let mut knocked: HashMap<Ipv4Addr, Instant> = HashMap::new();
+    // Indirizzi della casella già trattati. Gli annunci restano lì per minuti: si agisce solo
+    // quando compare una porta nuova, cioè un nuovo tentativo (ogni tentativo apre un socket nuovo).
+    let mut handled: HashMap<SocketAddrV4, Instant> = HashMap::new();
     let mut retry = Duration::from_secs(5);
     loop {
         if dht.bootstrap().await < 8 {
@@ -806,10 +805,13 @@ async fn presence(ctx: Presence, seen: Arc<Mutex<Seen>>, status: Arc<Mutex<Beaco
                 }
             };
             for (ip, ports) in genuine(&peers, inbox_marker(&id, b)) {
-                if knocked.get(&ip).is_some_and(|t| t.elapsed() < REKNOCK) || ports.is_empty() {
+                let fresh = ports.iter().any(|p| !handled.contains_key(&SocketAddrV4::new(ip, *p)));
+                if !fresh {
                     continue;
                 }
-                knocked.insert(ip, Instant::now());
+                for p in &ports {
+                    handled.insert(SocketAddrV4::new(ip, *p), Instant::now());
+                }
                 let hard = dht.seen_ports().len() >= 2;
                 trace!("host: in casella {ip} {ports:?}, nostro NAT simmetrico: {hard}");
                 for p in &ports {
@@ -825,11 +827,7 @@ async fn presence(ctx: Presence, seen: Arc<Mutex<Seen>>, status: Arc<Mutex<Beaco
                     tokio::spawn(spray_host(id.clone(), addrs, on_stream.clone()));
                 }
             }
-            knocked.retain(|_, t| t.elapsed() < Duration::from_secs(BUCKET * 2));
-        }
-        // ogni tanto i nodi vicini a una casella si rinnovano
-        if boxes.values().any(|c| c.len() < 3) {
-            boxes.clear();
+            handled.retain(|_, t| t.elapsed() < Duration::from_secs(BUCKET * 3));
         }
         sleep(POLL_EVERY).await;
         // ogni minuto si rifà la ricerca completa della casella

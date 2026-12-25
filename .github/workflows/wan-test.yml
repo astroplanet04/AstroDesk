@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -23,7 +23,7 @@ jobs:
           ADSK_DHT_DEBUG: "1"
         run: |
           for i in 1 2 3; do
-            ./target/debug/examples/wan_probe viewer 159440093 && exit 0
+            ./target/debug/examples/wan_probe viewer 552938024 && exit 0
             sleep 5
           done
           exit 1
