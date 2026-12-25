@@ -46,15 +46,20 @@ time; the viewer writes `ADSKWAN1` on the stream and then the usual handshake fo
 3. **Punching.** Each side sends small control packets (`0x00 "ADSK" role id`) to every address it learned. The host
    answers a viewer packet carrying its ID, which also opens its NAT. The viewer opens QUIC towards the first address
    that answered.
-4. **Local network.** The viewer also broadcasts its packet to port 21118, so a PC on the same network answers in
+4. **Symmetric NAT.** Each side also announces a marker port derived from the ID, and only IPs that announced the
+   marker count, which drops the random addresses some DHT nodes return. When a side's NAT shows different ports to
+   different DHT nodes it is symmetric: that side opens 64 sockets that all knock towards the other one, while the
+   other side sends packets to random ports in the observed range (100 per second) until one lands, as in Tailscale's
+   "birthday" technique. Tested over the internet from a GitHub macOS runner to a PC on a mobile hotspot: about 16 s.
+5. **Local network.** The viewer also broadcasts its packet to port 21118, so a PC on the same network answers in
    milliseconds even when the router cannot loop packets back to its own public address.
-5. **Invite codes.** `AD1-…` carries the ID and the host's addresses (DHT-observed public address, UPnP mapping, LAN
+6. **Invite codes.** `AD1-…` carries the ID and the host's addresses (DHT-observed public address, UPnP mapping, LAN
    and global IPv6); `AR1-…` carries the viewer's. Both are base32 with a checksum. Pasting the reply makes the host
    knock towards the viewer for 30 seconds, which covers NATs that only accept packets from addresses already contacted.
 
 Anyone who knows the ID can see the host's public IP in the DHT, and some DHT nodes return random addresses: the host
 knocks each address at most once every 30 seconds. Connections still need the password, and the five-attempt lockout
-applies as on every other path. When both PCs sit behind symmetric or carrier-grade NAT nothing direct works; the viewer
+applies as on every other path. When both PCs sit behind symmetric NAT nothing direct works; the viewer
 then reports it and a relay is the remaining option. If a relay is configured the viewer tries it first and falls back
 to the DHT when the relay does not know the ID.
 
