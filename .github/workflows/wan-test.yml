@@ -7,14 +7,18 @@ on:
 
 jobs:
   viewer:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxrandr-dev libxkbcommon-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libasound2-dev libclang-dev pkg-config
       - run: cargo build --locked -p astrodesk --example wan_probe
       - name: Collegamento tramite DHT
+        shell: bash
         env:
           ADSK_DHT_DEBUG: "1"
         run: |
