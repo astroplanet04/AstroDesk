@@ -112,7 +112,8 @@ fn datagrammi_estranei_ignorati() {
         format!("PUNCH {sid} x"),
         format!("PUNCH {} h", "0".repeat(32)),
         format!("{good} {}", "a".repeat(40)),
-        "x".repeat(20_000),
+        // macOS limita i datagrammi UDP in uscita a 9216 byte di default.
+        "x".repeat(if cfg!(target_os = "macos") { 8192 } else { 20_000 }),
     ] {
         h.send_to(bad.as_bytes(), addr).unwrap();
     }

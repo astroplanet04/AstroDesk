@@ -318,6 +318,8 @@ mod tests {
     fn il_bitrate_cambia_senza_keyframe() {
         let (w, h) = (640, 360);
         let mut enc = Encoder::new(w, h, 1000).unwrap();
+        // Isoliamo il cambio di bitrate dai keyframe periodici anche sulle build lente.
+        enc.key_every = Duration::MAX;
         let mut dec = Decoder::new().unwrap();
         enc.set_bitrate(6000);
         let mut n = 0;
