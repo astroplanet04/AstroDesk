@@ -317,8 +317,28 @@ fn blocca<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn dispositivo_uscita() -> Option<cpal::Device> {
+    #[cfg(windows)]
+    {
+        // CPAL 0.16 conserva l'enumeratore WASAPI globale anche quando il primo
+        // thread di sessione termina. Manteniamo il suo MTA per tutta la vita del processo.
+        static MTA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !MTA.get_or_init(|| {
+            #[link(name = "ole32")]
+            unsafe extern "system" {
+                fn CoIncrementMTAUsage(cookie: *mut *mut std::ffi::c_void) -> i32;
+            }
+            let mut cookie = std::ptr::null_mut();
+            unsafe { CoIncrementMTAUsage(&mut cookie) >= 0 }
+        }) {
+            return None;
+        }
+    }
+    cpal::default_host().default_output_device()
+}
+
 fn uscita_predefinita() -> Option<String> {
-    cpal::default_host().default_output_device()?.name().ok()
+    dispositivo_uscita()?.name().ok()
 }
 
 /// Ferma il thread dello stream quando viene droppato.
@@ -373,7 +393,7 @@ fn avvia_thread(
 /// Windows: il dispositivo di uscita, aperto come ingresso, va in loopback.
 #[cfg(windows)]
 fn sorgente() -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
-    let d = cpal::default_host().default_output_device()?;
+    let d = dispositivo_uscita()?;
     let c = d.default_output_config().ok()?;
     Some((d, c))
 }
@@ -495,7 +515,7 @@ where
 }
 
 fn apri_riproduzione(jitter: &Arc<Mutex<Jitter>>, rotto: Arc<AtomicBool>) -> Option<cpal::Stream> {
-    let device = cpal::default_host().default_output_device()?;
+    let device = dispositivo_uscita()?;
     let supportata = device.default_output_config().ok()?;
     let formato = supportata.sample_format();
     let config = supportata.config();
