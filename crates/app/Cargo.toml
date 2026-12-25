@@ -6,16 +6,49 @@ license-file.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["desktop"]
+# Programma completo per PC. Senza resta solo il lato di chi controlla (app Android)
+desktop = [
+    "dep:arboard",
+    "dep:enigo",
+    "dep:jpeg-encoder",
+    "dep:sha2",
+    "dep:tray-icon",
+    "dep:windows",
+    "dep:windows-service",
+    "dep:xcap",
+    "eframe/wayland",
+    "eframe/x11",
+]
+
+[[bin]]
+name = "astrodesk"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "screenshots"
+required-features = ["desktop"]
+
+[[test]]
+name = "e2e"
+required-features = ["desktop"]
+
+[[test]]
+name = "update"
+required-features = ["desktop"]
+
 [dependencies]
 astro-protocol = { path = "../protocol" }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
 rayon = "1"
-jpeg-encoder = "0.6"
+jpeg-encoder = { version = "0.6", optional = true }
 zune-jpeg = "0.4"
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 # video H.264 (compila OpenH264 dai sorgenti, licenza BSD)
 openh264 = "0.9"
 # audio del PC remoto
@@ -25,15 +58,16 @@ quinn = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # servizio di Windows (UAC, schermata di blocco, Ctrl+Alt+Canc)
-windows-service = "0.8"
+windows-service = { version = "0.8", optional = true }
 
 # cattura con Desktop Duplication (DXGI / Direct3D 11)
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
+optional = true
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -72,15 +106,15 @@ features = [
 ]
 
 [target.'cfg(not(windows))'.dependencies]
-xcap = "0.11"
-enigo = "0.6"
+xcap = { version = "0.11", optional = true }
+enigo = { version = "0.6", optional = true }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 enigo = "0.6"
 
 # icona nell'area di notifica (su Linux richiederebbe GTK: lì non c'è)
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tray-icon = "0.21"
+tray-icon = { version = "0.21", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

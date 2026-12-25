@@ -113,7 +113,13 @@ impl App {
                                 RichText::new(t("Aggiorna")).small().color(theme::ON_ACCENT),
                             )
                             .fill(theme::ACCENT);
-                            if ui.add(yes).clicked() {
+                            if !ui.add(yes).clicked() {
+                                // niente da fare
+                            } else if !update::can_self_update() {
+                                // pacchetto di sistema o AppImage: si scarica dalla pagina
+                                update::open_releases_page();
+                                next = Some(Updater::Hidden);
+                            } else {
                                 let (tx, rx) = channel();
                                 let (r, ctx) = (release.clone(), ui.ctx().clone());
                                 std::thread::spawn(move || {

@@ -378,14 +378,14 @@ fn sorgente() -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
     Some((d, c))
 }
 
-/// macOS non permette il loopback senza un driver virtuale.
-#[cfg(target_os = "macos")]
+/// macOS non permette il loopback senza un driver virtuale; il telefono controlla e basta.
+#[cfg(any(target_os = "macos", target_os = "android"))]
 fn sorgente() -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
     None
 }
 
 /// Linux: un ingresso "monitor" di PulseAudio/PipeWire, se ALSA lo espone.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 fn sorgente() -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
     let mut ingressi = cpal::default_host().input_devices().ok()?;
     let d = ingressi.find(|d| d.name().is_ok_and(|n| n.to_lowercase().contains("monitor")))?;

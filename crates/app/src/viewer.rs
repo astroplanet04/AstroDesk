@@ -1,6 +1,6 @@
 //! Lato di chi controlla: connessione, ricezione video, invio comandi e file.
 
-use crate::host::{dial, with_port};
+use crate::net::{dial, my_hello, with_port};
 use crate::p2p;
 use crate::transfer::{send_file, send_folder, Receiver};
 use astro_protocol::*;
@@ -134,7 +134,7 @@ impl Session {
         let stats = Arc::new(Mutex::new(Stats::default()));
         let started = Instant::now();
         let (queue, rx) = channel::<Msg>();
-        let _ = queue.send(Msg::Hello(crate::host::my_hello()));
+        let _ = queue.send(Msg::Hello(my_hello()));
 
         // Invio: coda separata così l'interfaccia non si blocca mai
         let w = writer.clone();
@@ -265,7 +265,9 @@ impl Session {
                         None => continue,
                     },
                     Msg::Clipboard(t) => {
+                        // Senza gli appunti di sistema (Android) il testo si ferma qui
                         *cl.lock().unwrap() = t.clone();
+                        #[cfg(feature = "desktop")]
                         if let Ok(mut c) = arboard::Clipboard::new() {
                             let _ = c.set_text(t);
                         }
@@ -282,7 +284,9 @@ impl Session {
         });
 
         // Appunti locali -> remoto
+        #[cfg(feature = "desktop")]
         let (al, cl, q) = (alive.clone(), clipboard.clone(), queue.clone());
+        #[cfg(feature = "desktop")]
         thread::spawn(move || {
             let Ok(mut clip) = arboard::Clipboard::new() else { return };
             let mut last = clip.get_text().unwrap_or_default();

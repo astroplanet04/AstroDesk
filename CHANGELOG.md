@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.4.0 - 2026-12-25
+
+### Added
+- **Access prompt:** with the one-time password the person at the controlled PC must accept each connection
+  (Accept/Decline, declined after 60 seconds). The fixed password still connects right away. Can be switched off
+- **H.264 video** with OpenH264 and **DXGI capture** on Windows: about 5 ms per 1080p frame instead of 33 ms with GDI.
+  JPEG stays as the fallback for older versions and screens above 4K
+- **Windows service** for unattended access: UAC prompts, the lock screen, Ctrl+Alt+Del and connections before login.
+  Switch it on in Settings (asks for administrator)
+- **P2P connections:** through the relay the two PCs try a direct QUIC link with UDP hole punching, and fall back to
+  the relay when NAT does not allow it. The toolbar shows `P2P` or `TCP`. Can be switched off for privacy
+- **Remote audio** (Windows hosts): ADPCM-compressed sound of the controlled PC, toggled from the toolbar
+- **Chat** in both directions during a session
+- **Folder transfer:** drop a folder to send it, or download a whole remote folder from the file browser
+- **Saved passwords** for recent PCs, encrypted (DPAPI on Windows), with a "forget" button
+- **Tray icon:** closing the window keeps AstroDesk reachable in the notification area (Windows and macOS)
+- **English interface**, chosen from the system language or in Settings
+- **Installers:** Windows setup (Inno Setup), macOS `.dmg`, Linux `.deb` and AppImage
+- **Android viewer** (`.apk`, signed with a debug key: install it manually)
+
+### Changed
+- Protocol 3: both PCs need 1.4. Older viewers get a "wrong version" message
+- The relay answers `OK <sid>` so the two sides can attempt P2P; 1.3 hosts still work with a 1.4 relay
+- The in-app update opens the release page when it cannot replace itself (`.deb`, AppImage, install for all users)
+
 ## 1.3.0 - 2026-12-24
 
 ### Added

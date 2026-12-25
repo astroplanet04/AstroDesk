@@ -3,12 +3,13 @@
 use crate::capture::{self, Grabber};
 use crate::config::{new_id, new_password, Config};
 use crate::input::Injector;
+pub use crate::net::{dial, my_hello, with_port};
 use crate::p2p;
 use crate::transfer::{list_dir, send_file, send_folder, Receiver};
 use crate::video::Encoder;
 use astro_protocol::*;
 use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -70,27 +71,6 @@ pub enum AgentCmd {
     Kick,
     NewPassword,
     Chat(String),
-}
-
-/// Aggiunge la porta predefinita se manca.
-pub fn with_port(addr: &str, port: u16) -> String {
-    let addr = addr.trim();
-    if addr.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
-        addr.to_string()
-    } else {
-        format!("{addr}:{port}")
-    }
-}
-
-pub fn dial(addr: &str) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "indirizzo non trovato");
-    for a in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&a, Duration::from_secs(8)) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
 }
 
 impl Host {
@@ -695,29 +675,6 @@ fn run_session(host: &Host, writer: SecureWriter, mut reader: SecureReader) {
     shared.writer.lock().unwrap().close();
     let _ = video.join();
     let _ = clip.join();
-}
-
-/// Chi sono, per l'altro lato.
-pub fn my_hello() -> Hello {
-    let name = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
-        .unwrap_or_default();
-    let os = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
-    Hello {
-        name,
-        os: os.into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        codecs: vec!["h264".into(), "jpeg".into()],
-        audio: crate::audio::available(),
-    }
 }
 
 fn stream_screen(s: &Shared) {

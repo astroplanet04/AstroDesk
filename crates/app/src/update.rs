@@ -153,6 +153,41 @@ fn install_target() -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+/// Pagina della release per chi non può aggiornarsi da solo.
+pub const RELEASES_PAGE: &str = "https://github.com/astroplanet04/AstroDesk/releases/latest";
+
+/// False se l'app non può sostituire sé stessa: AppImage, pacchetto .deb o installazione per
+/// tutti gli utenti (cartella senza permesso di scrittura). Allora si apre la pagina della release.
+pub fn can_self_update() -> bool {
+    if std::env::var_os("APPIMAGE").is_some() {
+        return false;
+    }
+    let Ok(target) = install_target() else { return false };
+    let Some(dir) = target.parent() else { return false };
+    let probe = dir.join(format!(".astrodesk-probe-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// Apre la pagina della release nel browser.
+pub fn open_releases_page() {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", RELEASES_PAGE]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(RELEASES_PAGE);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(RELEASES_PAGE);
+        c
+    };
+    let _ = cmd.spawn();
+}
+
 /// Scarica, verifica e installa. Ritorna il comando che avvia la nuova versione.
 pub fn install(release: &Release) -> Result<Command, String> {
     install_to(release, &install_target()?)

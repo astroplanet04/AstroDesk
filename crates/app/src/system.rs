@@ -137,7 +137,12 @@ pub fn autostart() -> bool {
 }
 
 pub fn set_autostart(on: bool) -> bool {
-    match std::env::current_exe() {
+    // Da AppImage l'exe vive in una cartella temporanea: conta il file .AppImage
+    let exe = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .ok_or(())
+        .or_else(|_| std::env::current_exe());
+    match exe {
         Ok(exe) => autorun::set(on, &exe.to_string_lossy()),
         Err(_) => !on && autorun::set(false, ""),
     }

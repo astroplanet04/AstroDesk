@@ -1,0 +1,39 @@
+name: Android
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add aarch64-linux-android
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build the APK
+        env:
+          # Facoltativi: con una chiave fissa gli aggiornamenti si installano sopra la versione vecchia
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          # NDK r27d, lo stesso usato per le prove in locale
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export JAVA_HOME="$JAVA_HOME_17_X64" PATH="$JAVA_HOME_17_X64/bin:$PATH"
+          if [ -n "$KEYSTORE_B64" ]; then
+            export KEYSTORE="$RUNNER_TEMP/astrodesk.keystore"
+            base64 -d <<<"$KEYSTORE_B64" > "$KEYSTORE"
+          fi
+          bash crates/android/build-apk.sh dist/AstroDesk-android-arm64.apk
+      - uses: actions/upload-artifact@v5
+        with:
+          name: AstroDesk-android-arm64
+          path: dist/AstroDesk-android-arm64.apk
+          if-no-files-found: error
