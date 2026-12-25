@@ -33,7 +33,7 @@ the relay. The host can switch P2P off (`p2p` in the config), in which case it d
 
 ## Connecting without a relay
 
-Since 1.4 a PC can be reached by ID with no server of ours (`wan.rs`, `dht.rs`). The host keeps one UDP socket, on
+Since 1.5 a PC can be reached by ID with no server of ours (`wan.rs`, `dht.rs`). The host keeps one UDP socket, on
 port 21118 when free, shared by three kinds of datagrams told apart by the first byte: our control packets (`0x00`),
 DHT messages (bencoded dictionaries) and QUIC (everything else). A QUIC endpoint on that socket accepts viewers at any
 time; the viewer writes `ADSKWAN1` on the stream and then the usual handshake follows.

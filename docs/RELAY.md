@@ -1,6 +1,6 @@
 # Running a relay
 
-A relay is optional: since 1.4 PCs find each other by ID through the public BitTorrent DHT and connect directly (see
+A relay is optional: since 1.5 PCs find each other by ID through the public BitTorrent DHT and connect directly (see
 [ARCHITECTURE.md](ARCHITECTURE.md#connecting-without-a-relay)). Run one if some of your networks block direct links,
 for example when both sides are behind carrier-grade NAT, or if you do not want IDs looked up on the DHT.
 

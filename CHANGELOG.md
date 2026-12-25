@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0 - 2026-12-25
+
+### Added
+- **Connect by ID without a relay:** the controlled PC announces itself on the public BitTorrent DHT under a hash of
+  its ID, the viewer looks it up and leaves its address in an inbox the host polls, then both punch through NAT and
+  connect with QUIC. PCs on the same network find each other by broadcast, and UPnP opens the port when the router
+  allows it. The relay becomes optional and is tried first when set
+- **Invite codes:** for networks where discovery is not enough, the controlled PC shows an `AD1-…` code; the viewer
+  pastes it and gets an `AR1-…` reply code to send back
+- **Symmetric NAT (mobile networks, hotspots):** the side with the hard NAT opens 64 sockets while the other probes
+  random ports in the observed range, as in Tailscale's "birthday" technique. Marker ports filter out the fake
+  addresses some DHT nodes return
+
+### Changed
+- The relay is optional. Settings, the home page and the Android app no longer ask for it to use an ID
+- Connecting by ID waits up to 60 seconds, invite codes up to 2 minutes, with a Cancel button
+
 ## 1.4.0 - 2026-12-25
 
 ### Added
@@ -9,12 +26,6 @@
   JPEG stays as the fallback for older versions and screens above 4K
 - **Windows service** for unattended access: UAC prompts, the lock screen, Ctrl+Alt+Del and connections before login.
   Switch it on in Settings (asks for administrator)
-- **Connect by ID without a relay:** the controlled PC announces itself on the public BitTorrent DHT under a hash of
-  its ID, the viewer looks it up and leaves its address in an inbox the host polls, then both punch through NAT and
-  connect with QUIC. PCs on the same network find each other by broadcast, and UPnP opens the port when the router
-  allows it. The relay becomes optional and is tried first when set
-- **Invite codes:** for networks where discovery is not enough, the controlled PC shows an `AD1-…` code; the viewer
-  pastes it and gets an `AR1-…` reply code to send back
 - **P2P connections:** through the relay the two PCs try a direct QUIC link with UDP hole punching, and fall back to
   the relay when NAT does not allow it. The toolbar shows `P2P` or `TCP`. Can be switched off for privacy
 - **Remote audio** (Windows hosts): ADPCM-compressed sound of the controlled PC, toggled from the toolbar

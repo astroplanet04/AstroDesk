@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "astro-protocol"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "bincode",
  "chacha20poly1305",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "astro-relay"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "astro-protocol",
  "rand 0.8.8",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "astrodesk"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "arboard",
  "astro-protocol",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "astrodesk-android"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "android-activity",
  "astro-protocol",
