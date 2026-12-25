@@ -238,6 +238,15 @@ impl Dht {
         count.into_iter().max_by_key(|(_, n)| *n).map(|(a, _)| a)
     }
 
+    /// Porte con cui i nodi ci vedono. Più di una vuol dire NAT simmetrico: una porta diversa
+    /// per ogni destinazione.
+    pub fn seen_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self.votes.lock().unwrap().values().map(|a| a.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
     fn remember(&self, node: Node) {
         let mut known = self.known.lock().unwrap();
         known.retain(|n| n.addr != node.addr);

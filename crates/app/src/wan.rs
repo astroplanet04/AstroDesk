@@ -30,7 +30,7 @@ use tokio::time::{interval, sleep, timeout, Instant};
 /// Prima cosa che il viewer scrive nel flusso QUIC: distingue AstroDesk da altro traffico.
 const WAN_TOKEN: &[u8] = b"ADSKWAN1";
 /// Tempo massimo per trovare l'host e aprire la via diretta.
-pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Con un invito c'è da mandare il codice di risposta e farlo incollare: serve più tempo.
 pub const INVITE_TIMEOUT: Duration = Duration::from_secs(120);
 const KNOCK_EVERY: Duration = Duration::from_millis(150);
@@ -46,6 +46,12 @@ const MAX_TARGETS: usize = 24;
 /// Risposte a bussate sconosciute al secondo, per non diventare un amplificatore.
 const MAX_REPLIES: u32 = 200;
 const CHANNEL: usize = 512;
+/// Socket aperti dal lato con NAT simmetrico: ognuno ha una porta pubblica diversa.
+const SPRAY: usize = 64;
+/// Durata dei tentativi contro un NAT simmetrico.
+const HARD_FOR: Duration = Duration::from_secs(30);
+/// Porte casuali provate al secondo verso un NAT simmetrico.
+const PROBES_PER_SEC: u64 = 100;
 
 /// Traccia su stderr con ADSK_DHT_DEBUG impostata.
 macro_rules! trace {
@@ -68,6 +74,47 @@ fn host_key(id: &str) -> dht::Id {
 /// Casella in cui chi vuole collegarsi lascia il proprio indirizzo.
 fn inbox_key(id: &str, bucket: u64) -> dht::Id {
     dht::key(&[b"astrodesk/inbox/v1/", id.as_bytes(), b"/", &bucket.to_be_bytes()])
+}
+
+/// Porta "marcatore" annunciata insieme a quella vera. Alcuni nodi della DHT restituiscono
+/// indirizzi inventati: valgono solo gli IP che hanno annunciato anche il marcatore.
+fn marker(id: &str, what: &[u8]) -> u16 {
+    let k = dht::key(&[b"astrodesk/marker/v1/", what, b"/", id.as_bytes()]);
+    1024 + u16::from_be_bytes([k[0], k[1]]) % 64000
+}
+
+fn host_marker(id: &str) -> u16 {
+    marker(id, b"host")
+}
+
+fn inbox_marker(id: &str, bucket: u64) -> u16 {
+    marker(id, &bucket.to_be_bytes())
+}
+
+/// IP che hanno annunciato il marcatore, ciascuno con le sue porte vere.
+fn genuine(peers: &[SocketAddrV4], mark: u16) -> Vec<(Ipv4Addr, Vec<u16>)> {
+    let ips: HashSet<Ipv4Addr> = peers.iter().filter(|p| p.port() == mark).map(|p| *p.ip()).collect();
+    let mut out: Vec<(Ipv4Addr, Vec<u16>)> = ips.into_iter().map(|ip| (ip, Vec::new())).collect();
+    for (ip, ports) in &mut out {
+        ports.extend(peers.iter().filter(|p| p.ip() == ip && p.port() != mark).map(|p| p.port()));
+        ports.sort_unstable();
+        ports.dedup();
+    }
+    out
+}
+
+/// Intervallo in cui un NAT simmetrico sceglie le porte: quello osservato, un po' allargato.
+/// Con porte molto sparse (annunci vecchi) si resta attorno alla mediana.
+fn port_range(ports: &[u16]) -> Option<(u16, u16)> {
+    if ports.len() < 2 {
+        return None;
+    }
+    let (mut lo, mut hi) = (ports[0], ports[ports.len() - 1]);
+    if hi - lo > 8000 {
+        let mid = ports[ports.len() / 2];
+        (lo, hi) = (mid.saturating_sub(2000), mid.saturating_add(2000));
+    }
+    Some((lo.saturating_sub(500).max(1024), hi.saturating_add(500)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -177,7 +224,11 @@ fn open_side(addr: SocketAddr, server: bool) -> io::Result<Side> {
     if addr.is_ipv4() {
         let _ = std.set_broadcast(true);
     }
-    let socket = Arc::new(UdpSocket::from_std(std)?);
+    side_from(Arc::new(UdpSocket::from_std(std)?), server)
+}
+
+/// QUIC su un socket già aperto. Chi altro tiene il socket può solo scrivere: legge il Mux.
+fn side_from(socket: Arc<UdpSocket>, server: bool) -> io::Result<Side> {
     let (ctrl_tx, ctrl) = mpsc::channel(CHANNEL);
     let (dht_tx, dht) = mpsc::channel(CHANNEL);
     let mux = Arc::new(Mux { io: socket.clone(), ctrl: ctrl_tx, dht: dht_tx });
@@ -433,6 +484,66 @@ async fn knock_loop(v4: Arc<UdpSocket>, v6: Option<Arc<UdpSocket>>, targets: Arc
 }
 
 // ---------------------------------------------------------------------------------------------
+// NAT simmetrico (tecnica "birthday")
+//
+// Un NAT simmetrico usa una porta pubblica diversa per ogni destinazione: quella vista dalla DHT
+// non vale verso l'altro PC. Il lato "difficile" apre SPRAY socket che bussano tutti verso
+// l'altro, creando altrettante porte aperte; il lato "facile" prova porte a caso nell'intervallo
+// osservato finché ne trova una. Con 64 porte aperte su qualche migliaio bastano pochi secondi.
+
+/// Prova porte a caso di `ip` nell'intervallo dato.
+async fn probe(socket: Arc<UdpSocket>, ip: Ipv4Addr, (lo, hi): (u16, u16), packet: Vec<u8>) {
+    let mut tick = interval(Duration::from_millis(1000 / PROBES_PER_SEC));
+    let end = Instant::now() + HARD_FOR;
+    while Instant::now() < end {
+        tick.tick().await;
+        let port = rand::Rng::gen_range(&mut rand::thread_rng(), lo..=hi);
+        let _ = socket.send_to(&packet, SocketAddr::from((ip, port))).await;
+    }
+}
+
+/// Apre SPRAY socket che bussano verso `targets`. Ritorna il primo che riceve `expected`, con il
+/// mittente, dopo avergli risposto.
+async fn spray(
+    targets: Vec<SocketAddr>,
+    packet: Vec<u8>,
+    expected: Vec<u8>,
+) -> Option<(Arc<UdpSocket>, SocketAddr)> {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut set = JoinSet::new();
+    for _ in 0..SPRAY {
+        let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else { break };
+        let socket = Arc::new(socket);
+        let (targets, packet, expected, tx) = (targets.clone(), packet.clone(), expected.clone(), tx.clone());
+        set.spawn(async move {
+            let mut tick = interval(Duration::from_millis(250));
+            let mut buf = [0u8; 64];
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        for t in &targets {
+                            let _ = socket.send_to(&packet, t).await;
+                        }
+                    }
+                    got = socket.recv_from(&mut buf) => {
+                        // gli errori sono ICMP di porte chiuse (Windows): si continua
+                        let Ok((n, from)) = got else { continue };
+                        if buf[..n] == expected[..] {
+                            let _ = socket.send_to(&packet, from).await;
+                            let _ = tx.send((socket.clone(), from)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let won = timeout(HARD_FOR, rx.recv()).await.ok().flatten();
+    set.abort_all();
+    won
+}
+
+// ---------------------------------------------------------------------------------------------
 // Lato host
 
 /// Stato mostrato nell'interfaccia.
@@ -499,9 +610,16 @@ impl Beacon {
         if let Some(Side { socket, endpoint, ctrl, dht: _ }) = v6 {
             endpoints.push(endpoint.clone());
             tasks.spawn_on(answer(socket, ctrl, id.clone()), rt.handle());
-            tasks.spawn_on(accept_loop(endpoint, on_stream), rt.handle());
+            tasks.spawn_on(accept_loop(endpoint, on_stream.clone()), rt.handle());
         }
-        tasks.spawn_on(presence(dht, id.clone(), targets.clone(), seen.clone(), status.clone()), rt.handle());
+        let ctx = Presence {
+            dht,
+            socket: s4.clone(),
+            id: id.clone(),
+            targets: targets.clone(),
+            on_stream: on_stream.clone(),
+        };
+        tasks.spawn_on(presence(ctx, seen.clone(), status.clone()), rt.handle());
         if upnp {
             tasks.spawn_on(keep_upnp(port, seen.clone()), rt.handle());
         }
@@ -618,14 +736,18 @@ async fn welcome(incoming: Incoming) -> io::Result<P2pStream> {
     timeout(Duration::from_secs(10), attempt).await.map_err(|_| io::Error::from(ErrorKind::TimedOut))?
 }
 
-/// Annunci sulla DHT e controllo della casella.
-async fn presence(
+/// Quello che serve all'host per farsi trovare e andare incontro a chi lo cerca.
+struct Presence {
     dht: Arc<Dht>,
+    socket: Arc<UdpSocket>,
     id: String,
     targets: Arc<Targets>,
-    seen: Arc<Mutex<Seen>>,
-    status: Arc<Mutex<BeaconStatus>>,
-) {
+    on_stream: OnStream,
+}
+
+/// Annunci sulla DHT e controllo della casella.
+async fn presence(ctx: Presence, seen: Arc<Mutex<Seen>>, status: Arc<Mutex<BeaconStatus>>) {
+    let Presence { dht, socket, id, targets, on_stream } = ctx;
     let set = |online: bool, text: &str| {
         let mut s = status.lock().unwrap();
         s.online = online;
@@ -637,7 +759,7 @@ async fn presence(
     let mut boxes: HashMap<u64, Vec<(Node, Vec<u8>)>> = HashMap::new();
     // Ultima raffica verso ciascun indirizzo della casella. Gli annunci restano lì per minuti e
     // alcuni nodi aggiungono indirizzi a caso: si bussa a ognuno al massimo ogni 30 secondi.
-    let mut knocked: HashMap<SocketAddrV4, Instant> = HashMap::new();
+    let mut knocked: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut retry = Duration::from_secs(5);
     loop {
         if dht.bootstrap().await < 8 {
@@ -655,6 +777,7 @@ async fn presence(
         if stale {
             let found = dht.lookup(me, true).await;
             let mut ok = dht.announce_to(me, &found.closest, None).await;
+            dht.announce_to(me, &found.closest, Some(host_marker(&id))).await;
             if let Some(u) = upnp {
                 ok += dht.announce_to(me, &found.closest, Some(u.port())).await;
             }
@@ -682,13 +805,24 @@ async fn presence(
                     found.peers
                 }
             };
-            if !peers.is_empty() {
-                trace!("host: casella {b}: {peers:?}");
-            }
-            for p in peers {
-                if knocked.get(&p).is_none_or(|t| t.elapsed() >= REKNOCK) {
-                    knocked.insert(p, Instant::now());
-                    targets.add(p.into(), Some(KNOCK_BURST));
+            for (ip, ports) in genuine(&peers, inbox_marker(&id, b)) {
+                if knocked.get(&ip).is_some_and(|t| t.elapsed() < REKNOCK) || ports.is_empty() {
+                    continue;
+                }
+                knocked.insert(ip, Instant::now());
+                let hard = dht.seen_ports().len() >= 2;
+                trace!("host: in casella {ip} {ports:?}, nostro NAT simmetrico: {hard}");
+                for p in &ports {
+                    targets.add(SocketAddr::from((ip, *p)), Some(KNOCK_BURST));
+                }
+                // NAT simmetrico dall'altra parte: porte a caso nel suo intervallo
+                if let Some(range) = port_range(&ports) {
+                    tokio::spawn(probe(socket.clone(), ip, range, p2p::hole(&id, Role::Host)));
+                }
+                // NAT simmetrico da questa parte: tanti socket verso di lui
+                if hard {
+                    let addrs = ports.iter().map(|p| SocketAddr::from((ip, *p))).collect();
+                    tokio::spawn(spray_host(id.clone(), addrs, on_stream.clone()));
                 }
             }
             knocked.retain(|_, t| t.elapsed() < Duration::from_secs(BUCKET * 2));
@@ -702,6 +836,28 @@ async fn presence(
         if now_secs() % 60 < POLL_EVERY.as_secs() {
             boxes.clear();
         }
+    }
+}
+
+/// Host dietro NAT simmetrico: il socket su cui arriva il viewer diventa un endpoint QUIC che
+/// accetta quella sola connessione.
+async fn spray_host(id: String, viewer: Vec<SocketAddr>, on_stream: OnStream) {
+    let Some((socket, from)) = spray(viewer, p2p::hole(&id, Role::Host), p2p::hole(&id, Role::Viewer)).await
+    else {
+        return;
+    };
+    trace!("host: spray riuscito verso {from}");
+    let Ok(Side { endpoint, ctrl, .. }) = side_from(socket.clone(), true) else { return };
+    let accept = async {
+        let incoming = endpoint.accept().await?;
+        welcome(incoming).await.ok()
+    };
+    let got = tokio::select! {
+        got = timeout(HARD_FOR, accept) => got.ok().flatten(),
+        () = answer(socket, ctrl, id) => None,
+    };
+    if let Some(stream) = got {
+        std::thread::spawn(move || on_stream(stream));
     }
 }
 
@@ -787,9 +943,18 @@ async fn reach(
     let dht = Dht::new(s4.clone(), d4);
     // Stato della ricerca, per un errore che dica cosa è andato storto
     let found_host = Arc::new(Mutex::new(false));
+    // connessioni aperte dai socket dello spray (nostro NAT simmetrico)
+    let (win_tx, mut wins) = mpsc::channel::<P2pStream>(1);
     if use_dht {
-        let (dht, id, targets, found) = (dht.clone(), id.clone(), targets.clone(), found_host.clone());
-        tasks.spawn(async move { seek(dht, id, targets, found).await });
+        let seeker = Seeker {
+            dht: dht.clone(),
+            socket: s4.clone(),
+            id: id.clone(),
+            targets: targets.clone(),
+            found: found_host.clone(),
+            wins: win_tx,
+        };
+        tasks.spawn(seek(seeker));
     }
     if let Some(attempt) = reply {
         let (dht, port) = (dht.clone(), s4.local_addr()?.port());
@@ -815,6 +980,7 @@ async fn reach(
                 }
                 continue;
             }
+            Some(stream) = wins.recv() => break Ok(stream),
             () = tokio::time::sleep_until(deadline) => break Err(failure(*found_host.lock().unwrap(), use_dht)),
         };
         let Some((data, from)) = packet else { continue };
@@ -843,8 +1009,19 @@ fn failure(found: bool, use_dht: bool) -> io::Error {
     io::Error::new(ErrorKind::TimedOut, text)
 }
 
+/// Quello che serve al viewer per cercare l'host.
+struct Seeker {
+    dht: Arc<Dht>,
+    socket: Arc<UdpSocket>,
+    id: String,
+    targets: Arc<Targets>,
+    found: Arc<Mutex<bool>>,
+    wins: mpsc::Sender<P2pStream>,
+}
+
 /// Cerca l'host sulla DHT e lascia il nostro indirizzo nella sua casella.
-async fn seek(dht: Arc<Dht>, id: String, targets: Arc<Targets>, found: Arc<Mutex<bool>>) {
+async fn seek(s: Seeker) {
+    let Seeker { dht, socket, id, targets, found, wins } = s;
     if dht.bootstrap().await == 0 {
         return;
     }
@@ -863,6 +1040,7 @@ async fn seek(dht: Arc<Dht>, id: String, targets: Arc<Targets>, found: Arc<Mutex
                     let key = inbox_key(&id, b);
                     let near = dht.lookup(key, true).await;
                     dht.announce_to(key, &near.closest, None).await;
+                    dht.announce_to(key, &near.closest, Some(inbox_marker(&id, b))).await;
                 }
                 // l'host potrebbe non aver ancora letto: ripetere non costa quasi niente
                 sleep(Duration::from_secs(8)).await;
@@ -870,19 +1048,46 @@ async fn seek(dht: Arc<Dht>, id: String, targets: Arc<Targets>, found: Arc<Mutex
         }
     };
     let look = async {
+        // a ogni IP dell'host si va incontro una volta sola con sonda e spray
+        let mut met: HashSet<Ipv4Addr> = HashSet::new();
         loop {
             let result = dht.lookup(me, true).await;
-            trace!("viewer: host trovato a {:?}", result.peers);
-            if !result.peers.is_empty() {
+            let hosts = genuine(&result.peers, host_marker(&id));
+            let hard = dht.seen_ports().len() >= 2;
+            trace!("viewer: host trovato a {hosts:?}, nostro NAT simmetrico: {hard}");
+            for (ip, ports) in hosts.into_iter().filter(|(_, p)| !p.is_empty()) {
                 *found.lock().unwrap() = true;
-            }
-            for p in result.peers {
-                targets.add(p.into(), None);
+                for p in &ports {
+                    targets.add(SocketAddr::from((ip, *p)), None);
+                }
+                if !met.insert(ip) {
+                    continue;
+                }
+                if let Some(range) = port_range(&ports) {
+                    tokio::spawn(probe(socket.clone(), ip, range, p2p::hole(&id, Role::Viewer)));
+                }
+                if hard {
+                    let addrs = ports.iter().map(|p| SocketAddr::from((ip, *p))).collect();
+                    tokio::spawn(spray_viewer(id.clone(), addrs, wins.clone()));
+                }
             }
             sleep(Duration::from_secs(6)).await;
         }
     };
     tokio::join!(post, look);
+}
+
+/// Viewer dietro NAT simmetrico: dal socket a cui l'host ha risposto si apre QUIC.
+async fn spray_viewer(id: String, host: Vec<SocketAddr>, wins: mpsc::Sender<P2pStream>) {
+    let Some((socket, from)) = spray(host, p2p::hole(&id, Role::Viewer), p2p::hole(&id, Role::Host)).await
+    else {
+        return;
+    };
+    trace!("viewer: spray riuscito verso {from}");
+    let Ok(side) = side_from(socket, false) else { return };
+    if let Ok(stream) = dial(side.endpoint, from).await {
+        let _ = wins.send(stream).await;
+    }
 }
 
 /// Prepara il codice di risposta con gli indirizzi di questo PC.
@@ -969,6 +1174,25 @@ mod tests {
         assert_eq!(t.tick().len(), 2);
         // `a` ha finito i colpi, `b` (scritto come IPv6 mappato) resta ed è normalizzato
         assert_eq!(t.tick(), vec!["1.2.3.5:5".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn solo_ip_con_marcatore() {
+        let p = |s: &str| s.parse::<SocketAddrV4>().unwrap();
+        let mark = host_marker("123456789");
+        let peers = [p("1.1.1.1:5000"), p(&format!("1.1.1.1:{mark}")), p("1.1.1.1:5003"), p("2.2.2.2:22657")];
+        assert_eq!(genuine(&peers, mark), vec![("1.1.1.1".parse().unwrap(), vec![5000, 5003])]);
+        assert_ne!(host_marker("123456789"), host_marker("123456780"));
+        assert_ne!(inbox_marker("123456789", 1), inbox_marker("123456789", 2));
+    }
+
+    #[test]
+    fn intervallo_di_porte() {
+        assert_eq!(port_range(&[53050]), None);
+        assert_eq!(port_range(&[53050, 53113, 55930]), Some((52550, 56430)));
+        // annunci vecchi molto lontani: si resta attorno alla mediana
+        assert_eq!(port_range(&[2000, 53050, 53060, 63000]), Some((50560, 55560)));
+        assert_eq!(port_range(&[1100, 1200]), Some((1024, 1700)));
     }
 
     #[test]
