@@ -12,6 +12,15 @@ use std::time::{Duration, Instant};
 fn fake_host(listener: TcpListener, jpeg: Vec<u8>, width: u32, height: u32) {
     let (stream, _) = listener.accept().unwrap();
     let (mut tx, mut rx, _) = handshake_host(stream, &["demo".into()]).unwrap();
+    let caps = vec!["jpeg".into(), SEARCH_CAPS.into()];
+    let hello = Hello {
+        name: "OFFICE-PC".into(),
+        os: "windows".into(),
+        version: "1.6.0".into(),
+        codecs: caps,
+        audio: true,
+    };
+    tx.send(&Msg::Hello(hello)).unwrap();
     tx.send(&Msg::Monitors { list: vec![Monitor { width, height }; 2], current: 0 }).unwrap();
     tx.send(&Msg::Permissions { input: true, clipboard: true, files: true }).unwrap();
     let tiles = vec![Tile { x: 0, y: 0, w: width, h: height, jpeg }];
@@ -30,6 +39,17 @@ fn fake_host(listener: TcpListener, jpeg: Vec<u8>, width: u32, height: u32) {
                     e("notes.txt", false, 2_100),
                 ]);
                 Msg::Dir { path: "D:\\Work".into(), entries }
+            }
+            Msg::Search { id, query, .. } if !query.is_empty() => {
+                let h = |path: &str, dir, size| Hit { path: path.into(), dir, size };
+                let hits = vec![
+                    h("D:\\Work\\Invoices\\2026", true, 0),
+                    h("D:\\Work\\Invoices\\2026\\invoice-0142.pdf", false, 184_000),
+                    h("D:\\Work\\Invoices\\2026\\invoice-0143.pdf", false, 201_500),
+                    h("D:\\Work\\Clients\\Rossi Srl\\invoice-draft.docx", false, 52_300),
+                    h("D:\\Work\\Projects\\Website\\assets\\invoice-template.html", false, 9_800),
+                ];
+                Msg::Found { id, hits, done: true }
             }
             _ => continue,
         };
@@ -56,7 +76,12 @@ impl eframe::App for Demo {
             })
         });
         if let Some(img) = shot {
-            let name = ["home", "settings", "session"][(self.step / 2 - 1).min(2)];
+            let name = match self.step {
+                2 => "home",
+                4 => "settings",
+                8 => "session",
+                _ => "search",
+            };
             let raw: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
             let file = format!("{}/{name}.jpg", self.out);
             let enc = jpeg_encoder::Encoder::new_file(file, 95).unwrap();
@@ -73,8 +98,11 @@ impl eframe::App for Demo {
                     self.app.connect(ctx, &addr, "demo");
                 }
                 6 => self.app.show_files(),
-                9 => std::process::exit(0),
-                2 | 4 | 8 => ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default())),
+                9 => self.app.search_files("invoice"),
+                11 => std::process::exit(0),
+                2 | 4 | 8 | 10 => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()))
+                }
                 _ => {}
             }
         }
@@ -100,6 +128,7 @@ fn main() -> eframe::Result {
         name: name.into(),
         last: now() - ago,
         secret: String::new(),
+        trusted: false,
     };
     let mut config = Config {
         id: "123456789".into(),
@@ -112,8 +141,15 @@ fn main() -> eframe::Result {
         recent("192.168.1.20", "Home server", 7_200),
         recent("456789123", "", 90_000),
     ];
+    config.add_trusted("Laptop");
+    config.trusted[0].last = now() - 3_600;
     let mut options = ui::window_options();
-    options.viewport = options.viewport.with_active(false).with_inner_size([1120.0, 680.0]);
+    // Fuori dallo schermo: le schermate si prendono dalla GPU, non serve vederla
+    options.viewport = options
+        .viewport
+        .with_active(false)
+        .with_inner_size([1120.0, 680.0])
+        .with_position([-4000.0, -4000.0]);
     let out = out.clone();
     eframe::run_native(
         "AstroDesk demo",

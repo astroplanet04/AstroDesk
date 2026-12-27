@@ -33,12 +33,18 @@ fn main() -> eframe::Result {
     }
     astrodesk::update::cleanup();
     capture::dpi_aware();
+    let config = Config::load();
+    // Avvio con il sistema: nascosti nell'area di notifica, dove c'è (Windows, macOS)
+    let background = std::env::args().any(|a| a == ui::BACKGROUND_ARG);
     eframe::run_native(
         "AstroDesk",
         ui::window_options(),
-        Box::new(|cc| {
-            let app = ui::App::new(&cc.egui_ctx, Config::load());
+        Box::new(move |cc| {
+            let mut app = ui::App::new(&cc.egui_ctx, config);
             app.host.start();
+            if background {
+                app.start_hidden(&cc.egui_ctx);
+            }
             #[cfg(windows)]
             {
                 let ctx = cc.egui_ctx.clone();

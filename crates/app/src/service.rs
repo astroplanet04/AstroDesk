@@ -771,6 +771,10 @@ pub enum IpcRequest {
     InviteReply {
         code: String,
     },
+    /// chiave di accesso sempre attivo da consegnare a chi controlla
+    Trust {
+        token: String,
+    },
 }
 
 /// Le impostazioni dell'interfaccia che valgono anche per l'host del servizio.
@@ -785,6 +789,9 @@ pub struct AgentSettings {
     pub direct: bool,
     pub direct_port: u16,
     pub p2p: bool,
+    /// dispositivi con accesso sempre attivo: identificativo, nome, chiave
+    #[serde(default)]
+    pub trusted: Vec<(String, String, String)>,
 }
 
 /// Dall'agent all'interfaccia.

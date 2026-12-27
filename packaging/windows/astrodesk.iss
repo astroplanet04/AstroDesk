@@ -74,7 +74,7 @@ Name: "{autodesktop}\AstroDesk"; Filename: "{app}\AstroDesk.exe"; Tasks: desktop
 
 [Run]
 ; Stessa voce che scrive l'app dalle Impostazioni, nel profilo di chi ha avviato il setup
-Filename: "{sys}\reg.exe"; Parameters: "add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v AstroDesk /d ""\""{app}\AstroDesk.exe\"""" /f"; Flags: runhidden runasoriginaluser; Tasks: autostart
+Filename: "{sys}\reg.exe"; Parameters: "add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v AstroDesk /d ""\""{app}\AstroDesk.exe\"" --background"" /f"; Flags: runhidden runasoriginaluser; Tasks: autostart
 Filename: "{app}\AstroDesk.exe"; Description: "{cm:LaunchProgram,AstroDesk}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]

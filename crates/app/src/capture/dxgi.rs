@@ -54,6 +54,7 @@ impl DxgiGrabber {
             )
             .ok()?;
             let device = device?;
+            gpu_priority(&device);
             let duplication = Some(output.DuplicateOutput(&device).ok()?);
             let mut grabber = Self {
                 area,
@@ -214,6 +215,30 @@ impl DxgiGrabber {
         let lines = self.canvas.pixels_mut().chunks_exact_mut(row).skip(y).take(h);
         for (line, old) in lines.zip(self.under.chunks_exact(w * 4)) {
             line[x * 4..(x + w) * 4].copy_from_slice(old);
+        }
+    }
+}
+
+/// Priorità alta sulla GPU, come fa Sunshine. Con un gioco che occupa la scheda video (su una
+/// integrata soprattutto) la copia dello schermo aspetta il suo turno anche 100-300 ms, e il video
+/// remoto scende a pochi fotogrammi al secondo proprio mentre si gioca.
+fn gpu_priority(device: &ID3D11Device) {
+    unsafe {
+        if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+            let _ = dxgi.SetGPUThreadPriority(7);
+        }
+        // D3DKMTSetProcessSchedulingPriorityClass non è nelle intestazioni pubbliche: si cerca in
+        // gdi32. HIGH (4) basta e non chiede privilegi; REALTIME potrebbe bloccare il sistema.
+        type SetClass = unsafe extern "system" fn(isize, i32) -> i32;
+        let gdi = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"gdi32.dll".as_ptr().cast());
+        if gdi.is_null() {
+            return;
+        }
+        let name = c"D3DKMTSetProcessSchedulingPriorityClass";
+        if let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(gdi, name.as_ptr().cast())
+        {
+            let set: SetClass = std::mem::transmute(f);
+            set(windows_sys::Win32::System::Threading::GetCurrentProcess() as isize, 4);
         }
     }
 }

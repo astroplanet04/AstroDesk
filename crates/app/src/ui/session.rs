@@ -4,8 +4,8 @@ use super::i18n::{fill, t};
 use super::theme::{self, icon, muted};
 use super::App;
 use crate::input::{self, keys};
-use crate::viewer::{Event, Session};
-use astro_protocol::{Entry, Hello, Monitor, Msg};
+use crate::viewer::{Event, Hotkey, Session};
+use astro_protocol::{Entry, Hello, Hit, Monitor, Msg, GAME_CAPS, SEARCH_CAPS, SEARCH_LIMIT};
 use eframe::egui::{self, Color32, RichText};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -27,11 +27,37 @@ struct Files {
     entries: Vec<Entry>,
     error: String,
     loading: bool,
+    /// testo del campo di ricerca: filtra subito la cartella aperta
+    filter: String,
+    /// ricerca nelle sottocartelle, fatta dal PC remoto
+    search: Option<Search>,
+    last_search: u32,
+}
+
+struct Search {
+    id: u32,
+    /// cartella di partenza ("" = tutti i dischi) e testo cercato
+    root: String,
+    query: String,
+    hits: Vec<Hit>,
+    done: bool,
+}
+
+/// Cosa è stato cliccato in una riga del pannello dei file.
+#[derive(PartialEq)]
+enum RowClick {
+    None,
+    Open,
+    DownloadFolder,
 }
 
 pub(super) struct Remote {
     session: Session,
     title: String,
+    /// ID o indirizzo usato per collegarsi (vuoto con un codice di invito)
+    pub target: String,
+    /// chiave di accesso sempre attivo appena ricevuta, da salvare nei recenti
+    pub trust: Option<String>,
     started: Instant,
     texture: Option<egui::TextureHandle>,
     monitors: Vec<Monitor>,
@@ -54,13 +80,23 @@ pub(super) struct Remote {
     chat_open: bool,
     chat_draft: String,
     unread: usize,
+    /// modalità gioco scelta: il primo clic sull'immagine cattura il puntatore
+    game: bool,
+    /// puntatore catturato: il mouse manda movimenti relativi
+    locked: bool,
+    /// resto dei movimenti sotto il pixel
+    rel: egui::Vec2,
+    /// Ctrl+Alt+Maiusc+M quando i tasti arrivano dalla finestra (Linux, macOS)
+    combo: Hotkey,
 }
 
 impl Remote {
-    pub fn new(session: Session, title: String) -> Self {
+    pub fn new(session: Session, title: String, target: String) -> Self {
         Self {
             session,
             title,
+            target,
+            trust: None,
             started: Instant::now(),
             texture: None,
             monitors: Vec::new(),
@@ -81,21 +117,94 @@ impl Remote {
             chat_open: false,
             chat_draft: String::new(),
             unread: 0,
+            game: false,
+            locked: false,
+            rel: egui::Vec2::ZERO,
+            combo: Hotkey::default(),
+        }
+    }
+
+    /// L'host capisce i movimenti relativi (AstroDesk 1.6 o successivo).
+    fn supports_game(&self) -> bool {
+        self.remote.as_ref().is_some_and(|h| h.codecs.iter().any(|c| c == GAME_CAPS))
+    }
+
+    /// Cattura o libera il puntatore. Su Windows e Linux resta chiuso nella finestra e nascosto
+    /// (i movimenti arrivano comunque, grezzi); su macOS si blocca del tutto.
+    fn set_locked(&mut self, ctx: &egui::Context, on: bool) {
+        if self.locked == on {
+            return;
+        }
+        self.locked = on;
+        let grab = match (on, cfg!(target_os = "macos")) {
+            (false, _) => egui::CursorGrab::None,
+            (true, true) => egui::CursorGrab::Locked,
+            (true, false) => egui::CursorGrab::Confined,
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!on));
+        self.rel = egui::Vec2::ZERO;
+        if on {
+            let text = t("Mouse catturato: Ctrl+Alt+Maiusc+M per liberarlo");
+            self.notice = Some((text.into(), Instant::now()));
+        } else {
+            // Nessun tasto del mouse deve restare premuto sul PC remoto
+            for (b, down) in self.buttons.iter_mut().enumerate() {
+                if std::mem::take(down) {
+                    self.session.send(Msg::Click { button: b as u8, down: false });
+                }
+            }
         }
     }
 
     fn browse(&mut self, path: String) {
+        // In un'altra cartella la ricerca di prima non vale più
+        if path != self.files.path {
+            self.stop_search();
+            self.files.filter.clear();
+        }
         self.files.loading = true;
         self.files.error.clear();
         self.session.send(Msg::ListDir(path));
+    }
+
+    /// L'host sa cercare nelle sottocartelle (AstroDesk 1.6 o successivo).
+    fn supports_search(&self) -> bool {
+        self.remote.as_ref().is_some_and(|h| h.codecs.iter().any(|c| c == SEARCH_CAPS))
+    }
+
+    /// Cerca il testo del campo nella cartella aperta e in tutte le sue sottocartelle.
+    fn start_search(&mut self) {
+        let query = self.files.filter.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.files.last_search = self.files.last_search.wrapping_add(1).max(1);
+        let (id, root) = (self.files.last_search, self.files.path.clone());
+        self.session.send(Msg::Search { id, root: root.clone(), query: query.clone() });
+        self.files.search = Some(Search { id, root, query, hits: Vec::new(), done: false });
+    }
+
+    /// Chiude i risultati; se la ricerca è ancora in corso il PC remoto la ferma.
+    fn stop_search(&mut self) {
+        if let Some(s) = self.files.search.take() {
+            if !s.done {
+                self.files.last_search = self.files.last_search.wrapping_add(1).max(1);
+                let id = self.files.last_search;
+                self.session.send(Msg::Search { id, root: String::new(), query: String::new() });
+            }
+        }
     }
 
     /// Applica quello che è arrivato dalla rete. Ritorna il motivo se la sessione è finita.
     fn receive(&mut self, ctx: &egui::Context) -> Option<String> {
         let mut closed = None;
         let events = std::mem::take(&mut *self.session.events.lock().unwrap());
-        for event in events {
+        // Se ne sono arrivati più di uno insieme, i fotogrammi interi prima dell'ultimo sono già vecchi
+        let last_full = events.iter().rposition(|e| matches!(e, Event::Frame(f) if f.is_full()));
+        for (i, event) in events.into_iter().enumerate() {
             match event {
+                Event::Frame(_) if last_full.is_some_and(|l| i < l) => {}
                 Event::Frame(f) => {
                     let size = [f.width, f.height];
                     if self.texture.as_ref().is_none_or(|t| t.size() != size) {
@@ -104,11 +213,13 @@ impl Remote {
                     }
                     if let Some(t) = self.texture.as_mut() {
                         for p in f.patches {
-                            let img = egui::ColorImage::from_rgb([p.w, p.h], &p.rgb);
-                            t.set_partial([p.x, p.y], img, egui::TextureOptions::LINEAR);
+                            if p.image.size == size {
+                                t.set(p.image, egui::TextureOptions::LINEAR);
+                            } else {
+                                t.set_partial([p.x, p.y], p.image, egui::TextureOptions::LINEAR);
+                            }
                         }
                     }
-                    self.session.send(Msg::FrameAck);
                 }
                 Event::Monitors(list, current) => {
                     self.monitors = list;
@@ -135,6 +246,18 @@ impl Remote {
                 Event::Waiting => self.waiting = true,
                 Event::Accepted => self.waiting = false,
                 Event::Hello(h) => self.remote = Some(h),
+                Event::Trusted(token) => {
+                    let text = t("Accesso sempre attivo: potrai ricollegarti a questo PC senza conferma");
+                    self.notice = Some((text.into(), Instant::now()));
+                    self.trust = Some(token);
+                }
+                Event::Found(id, hits, done) => {
+                    if let Some(s) = self.files.search.as_mut().filter(|s| s.id == id) {
+                        let room = SEARCH_LIMIT.saturating_sub(s.hits.len());
+                        s.hits.extend(hits.into_iter().take(room));
+                        s.done |= done;
+                    }
+                }
                 Event::Chat(t) => {
                     self.chat.push((false, t));
                     if !self.chat_open {
@@ -212,6 +335,15 @@ impl Remote {
                     }
                 });
             });
+            if self.supports_game() && self.can_input {
+                let hint = t("Cattura il puntatore e manda movimenti relativi, come vogliono i giochi in prima persona. Ctrl+Alt+Maiusc+M lo cattura o lo libera.");
+                if ui.selectable_label(self.game, t("Mouse da gioco")).on_hover_text(hint).clicked() {
+                    self.game = !self.game;
+                    if !self.game {
+                        self.set_locked(ui.ctx(), false);
+                    }
+                }
+            }
             let chat = if self.unread > 0 { fill("Chat ({})", &[&self.unread]) } else { t("Chat").into() };
             if ui.selectable_label(self.chat_open, chat).clicked() {
                 self.chat_open = !self.chat_open;
@@ -246,10 +378,12 @@ impl Remote {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                 }
                 let s = *self.session.stats.lock().unwrap();
+                let size = self.texture.as_ref().map(|t| format!("{}x{}   ", t.size()[0], t.size()[1]));
                 let text = format!(
-                    "{} fps   {:.1} Mbit/s   {} ms   {}",
+                    "{} fps   {:.1} Mbit/s   {}{} ms   {}",
                     s.fps,
                     s.kbit as f64 / 1000.0,
+                    size.unwrap_or_default(),
                     s.ping_ms,
                     self.session.link
                 );
@@ -279,6 +413,8 @@ impl Remote {
         });
         let place = if self.files.path.is_empty() { t("Dischi") } else { &self.files.path };
         ui.add(egui::Label::new(muted(place).size(12.5)).truncate());
+        ui.add_space(6.0);
+        self.search_box(ui);
         if !self.files.error.is_empty() {
             ui.add(
                 egui::Label::new(
@@ -291,57 +427,132 @@ impl Remote {
         if self.files.loading {
             ui.spinner();
         }
-        ui.label(
-            muted(t("Clicca un file per scaricarlo, trascinane uno sulla finestra per inviarlo.")).small(),
-        );
         ui.separator();
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let count = self.files.entries.len();
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 34.0, count, |ui, rows| {
-            for e in &self.files.entries[rows] {
-                let (rect, row) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
-                if row.hovered() {
-                    ui.painter().rect_filled(rect, 6.0, theme::RAISED);
-                }
-                let mut line = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                let (symbol, color) = match (e.dir, row.hovered()) {
-                    (true, _) => (icon::FOLDER, theme::ACCENT),
-                    (false, true) => (icon::DOWNLOAD, theme::TEXT),
-                    (false, false) => (icon::FILE, theme::MUTED),
-                };
-                line.label(RichText::new(symbol).font(theme::icons(14.0)).color(color));
-                line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !e.dir {
-                        ui.label(muted(theme::size(e.size)).size(12.0));
-                    } else if row.hovered() || ui.rect_contains_pointer(rect) {
-                        let get = egui::Button::new(RichText::new(icon::DOWNLOAD).font(theme::icons(13.0)))
-                            .frame(false);
-                        if ui.add(get).on_hover_text("Scarica la cartella").clicked() {
-                            self.session.send(Msg::GetFolder(join(&self.files.path, &e.name)));
-                        }
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(&e.name).truncate());
-                    });
-                });
-                if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    let path = join(&self.files.path, &e.name);
-                    if e.dir {
-                        go = Some(path);
-                    } else {
-                        self.session.send(Msg::GetFile(path));
-                    }
-                }
+        if self.files.search.is_some() {
+            if let Some(path) = self.search_results(ui) {
+                go = Some(path);
             }
-        });
+        } else {
+            self.folder_list(ui, &mut go);
+        }
         if let Some(path) = go {
             self.browse(path);
         }
+    }
+
+    /// Campo di ricerca: scrivendo filtra la cartella aperta; Invio (o la lente) cerca anche
+    /// nelle sottocartelle, sul PC remoto.
+    fn search_box(&mut self, ui: &mut egui::Ui) {
+        let deep = self.supports_search();
+        let mut start = false;
+        // Da destra: prima la lente, poi il campo prende esattamente lo spazio che resta
+        // (un pixel in più farebbe crescere il pannello a ogni fotogramma)
+        let row = egui::vec2(ui.available_width(), 38.0);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut button = false;
+            if deep {
+                button = theme::icon_button(ui, icon::SEARCH, t("Cerca anche nelle sottocartelle")).clicked();
+            }
+            let hint = if self.files.path.is_empty() {
+                t("Cerca nei dischi")
+            } else {
+                t("Cerca in questa cartella")
+            };
+            let field = theme::field(ui, &mut self.files.filter, hint, false, f32::INFINITY);
+            // Cambiare il testo chiude i risultati di prima: si torna al filtro immediato
+            if field.changed() && self.files.search.is_some() {
+                self.stop_search();
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if deep && enter {
+                field.request_focus();
+            }
+            start = deep && (button || enter);
+        });
+        if start && !self.files.filter.trim().is_empty() {
+            self.start_search();
+        }
+        let typing = !self.files.filter.trim().is_empty() && self.files.search.is_none();
+        let tip = match (typing, deep) {
+            (true, true) => t("Invio: cerca anche in tutte le sottocartelle. * e ? come in Esplora file."),
+            (false, _) => t("Clicca un file per scaricarlo, trascinane uno sulla finestra per inviarlo."),
+            (true, false) => t("Il PC remoto ha una versione che cerca solo nella cartella aperta."),
+        };
+        ui.label(muted(tip).small());
+    }
+
+    /// Contenuto della cartella, filtrato dal testo del campo di ricerca.
+    fn folder_list(&mut self, ui: &mut egui::Ui, go: &mut Option<String>) {
+        let terms: Vec<String> =
+            self.files.filter.to_lowercase().split_whitespace().map(String::from).collect();
+        let visible: Vec<usize> = (0..self.files.entries.len())
+            .filter(|&i| {
+                terms.is_empty()
+                    || crate::transfer::name_matches(&self.files.entries[i].name.to_lowercase(), &terms)
+            })
+            .collect();
+        if visible.is_empty() && !terms.is_empty() && !self.files.loading {
+            ui.label(muted(t("Nessun elemento con questo nome in questa cartella.")));
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 34.0, visible.len(), |ui, rows| {
+            for &i in &visible[rows] {
+                let e = &self.files.entries[i];
+                let path = join(&self.files.path, &e.name);
+                match file_row(ui, &e.name, None, e.dir, e.size) {
+                    RowClick::Open if e.dir => *go = Some(path),
+                    RowClick::Open => self.session.send(Msg::GetFile(path)),
+                    RowClick::DownloadFolder => self.session.send(Msg::GetFolder(path)),
+                    RowClick::None => {}
+                }
+            }
+        });
+    }
+
+    /// Risultati della ricerca nelle sottocartelle. Ritorna la cartella da aprire, se cliccata.
+    fn search_results(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let mut open = None;
+        let mut close = false;
+        let s = self.files.search.as_ref()?;
+        let count = s.hits.len();
+        ui.horizontal(|ui| {
+            if !s.done {
+                ui.spinner();
+            }
+            let status = match (s.done, count) {
+                (false, n) => fill("Ricerca in corso: {}", &[&n]),
+                (true, 0) => t("Nessun risultato").to_string(),
+                (true, n) if n >= SEARCH_LIMIT => fill("Primi {} risultati", &[&n]),
+                (true, 1) => t("1 risultato").to_string(),
+                (true, n) => fill("{} risultati", &[&n]),
+            };
+            ui.label(RichText::new(status).font(theme::semibold(13.5)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hint = if s.done { t("Chiudi i risultati") } else { t("Ferma la ricerca") };
+                close = theme::icon_button(ui, icon::CLOSE, hint).clicked();
+            });
+        });
+        let place = if s.root.is_empty() { t("tutti i dischi") } else { s.root.as_str() };
+        ui.add(egui::Label::new(muted(fill("«{}» in {}", &[&s.query, &place])).size(12.0)).truncate());
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 44.0, count, |ui, rows| {
+            for hit in &s.hits[rows] {
+                let name =
+                    hit.path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(&hit.path);
+                let folder = parent(&hit.path);
+                match file_row(ui, name, Some(&folder), hit.dir, hit.size) {
+                    RowClick::Open if hit.dir => open = Some(hit.path.clone()),
+                    RowClick::Open => self.session.send(Msg::GetFile(hit.path.clone())),
+                    RowClick::DownloadFolder => self.session.send(Msg::GetFolder(hit.path.clone())),
+                    RowClick::None => {}
+                }
+            }
+        });
+        if close || open.is_some() {
+            self.stop_search();
+        }
+        open
     }
 
     fn screen(&mut self, ui: &mut egui::Ui) {
@@ -365,11 +576,22 @@ impl Remote {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter().image(t.id(), rect, uv, Color32::WHITE);
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        if !self.can_input || !self.supports_game() {
+            self.game = false;
+            self.set_locked(&ctx, false);
+        }
         if self.can_input {
             if response.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::None); // si vede il cursore remoto
             }
-            self.forward_mouse(&ctx, rect, response.hovered());
+            if self.locked {
+                self.forward_relative(&ctx, rect);
+            } else if self.game && response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                // Questo clic serve solo a catturare il puntatore: non arriva al gioco
+                self.set_locked(&ctx, true);
+            } else {
+                self.forward_mouse(&ctx, rect, response.hovered());
+            }
             if input::KEYS_FROM_WINDOW && ctx.input(|i| i.focused) {
                 self.forward_keys(&ctx);
             }
@@ -419,24 +641,70 @@ impl Remote {
         }
     }
 
+    /// Puntatore catturato: movimenti grezzi del mouse (senza accelerazione) e tasti senza posizione.
+    fn forward_relative(&mut self, ctx: &egui::Context, rect: egui::Rect) {
+        for event in ctx.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::MouseMoved(delta) => self.rel += delta,
+                egui::Event::PointerButton { button, pressed, .. } => {
+                    let b = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Secondary => 1,
+                        egui::PointerButton::Middle => 2,
+                        _ => continue,
+                    };
+                    if self.buttons[b] != pressed {
+                        self.buttons[b] = pressed;
+                        self.session.send(Msg::Click { button: b as u8, down: pressed });
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let k = match unit {
+                        egui::MouseWheelUnit::Line => 120.0,
+                        egui::MouseWheelUnit::Page => 360.0,
+                        egui::MouseWheelUnit::Point => 2.4,
+                    };
+                    self.session.send(Msg::Wheel { dx: (-delta.x * k) as i32, dy: (delta.y * k) as i32 });
+                }
+                _ => {}
+            }
+        }
+        let (dx, dy) = (self.rel.x.trunc(), self.rel.y.trunc());
+        if dx != 0.0 || dy != 0.0 {
+            self.rel -= egui::vec2(dx, dy);
+            let clamp = |v: f32| v.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            self.session.send(Msg::MouseRelative { dx: clamp(dx), dy: clamp(dy) });
+        }
+        // Il puntatore nascosto resta sopra l'immagine: un clic non deve finire sulla barra
+        if ctx.pointer_latest_pos().is_some_and(|p| !rect.shrink(40.0).contains(p)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
+        }
+    }
+
     /// Linux e macOS: i tasti arrivano come eventi della finestra.
     fn forward_keys(&mut self, ctx: &egui::Context) {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
-        let send = |held: &mut std::collections::HashSet<(u16, bool)>, scan: keys::Scan, down: bool| {
-            // Niente pressioni doppie né rilasci di tasti mai premuti
-            if (down && held.insert(scan)) || (!down && held.remove(&scan)) {
-                self.session.send(Msg::Key { scan: scan.0, extended: scan.1, down });
-            }
-        };
-        for (scan, down) in keys::modifiers(mods) {
-            send(&mut self.held, scan, down);
-        }
+        let mut list: Vec<(keys::Scan, bool)> = keys::modifiers(mods).into_iter().collect();
         for event in events {
             if let egui::Event::Key { key, physical_key, pressed, .. } = event {
                 if let Some(scan) = keys::from_egui(physical_key.unwrap_or(key)) {
-                    send(&mut self.held, scan, pressed);
+                    list.push((scan, pressed));
                 }
             }
+        }
+        for (scan, down) in list {
+            // Niente pressioni doppie né rilasci di tasti mai premuti
+            if !((down && self.held.insert(scan)) || (!down && self.held.remove(&scan))) {
+                continue;
+            }
+            let mut hit = false;
+            if self.combo.feed(scan.0, down, &mut hit) {
+                if hit {
+                    self.session.hotkey.store(true, Ordering::SeqCst);
+                }
+                continue;
+            }
+            self.session.send(Msg::Key { scan: scan.0, extended: scan.1, down });
         }
     }
 
@@ -500,6 +768,55 @@ fn bar_frame() -> egui::Frame {
 }
 
 /// I percorsi sono del PC remoto: si usa il suo separatore, non quello locale.
+/// Riga del pannello dei file: icona, nome (con la cartella sotto, nei risultati di ricerca),
+/// dimensione o pulsante per scaricare la cartella.
+fn file_row(ui: &mut egui::Ui, name: &str, place: Option<&str>, dir: bool, size: u64) -> RowClick {
+    let height = if place.is_some() { 44.0 } else { 34.0 };
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+    let hovered = row.hovered() || ui.rect_contains_pointer(rect);
+    if hovered {
+        ui.painter().rect_filled(rect, 6.0, theme::RAISED);
+    }
+    let mut click = RowClick::None;
+    let mut line = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let (symbol, color) = match (dir, hovered) {
+        (true, _) => (icon::FOLDER, theme::ACCENT),
+        (false, true) => (icon::DOWNLOAD, theme::TEXT),
+        (false, false) => (icon::FILE, theme::MUTED),
+    };
+    line.label(RichText::new(symbol).font(theme::icons(14.0)).color(color));
+    line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if !dir {
+            ui.label(muted(theme::size(size)).size(12.0));
+        } else if hovered {
+            let get = egui::Button::new(RichText::new(icon::DOWNLOAD).font(theme::icons(13.0))).frame(false);
+            if ui.add(get).on_hover_text(t("Scarica la cartella")).clicked() {
+                click = RowClick::DownloadFolder;
+            }
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match place {
+            Some(place) => {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(name).truncate());
+                    ui.add(egui::Label::new(muted(place).size(11.5)).truncate());
+                });
+            }
+            None => {
+                ui.add(egui::Label::new(name).truncate());
+            }
+        });
+    });
+    if click == RowClick::None && row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        click = RowClick::Open;
+    }
+    click
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() || dir.ends_with(['\\', '/']) {
         format!("{dir}{name}")
@@ -527,6 +844,14 @@ impl App {
         if let Some(r) = self.remote.as_mut() {
             r.files.open = true;
             r.browse(r.files.path.clone());
+        }
+    }
+
+    /// Cerca nelle sottocartelle remote (usato per le schermate del README).
+    pub fn search_files(&mut self, query: &str) {
+        if let Some(r) = self.remote.as_mut() {
+            r.files.filter = query.to_string();
+            r.start_search();
         }
     }
 
@@ -563,6 +888,7 @@ impl App {
             let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(16);
             egui::SidePanel::right("file")
                 .default_width(320.0)
+                .max_width(560.0)
                 .frame(frame)
                 .show(ctx, |ui| r.files_panel(ui));
         }
@@ -570,10 +896,17 @@ impl App {
         egui::CentralPanel::default().frame(black).show(ctx, |ui| r.screen(ui));
         r.toast(ctx);
 
+        // Ctrl+Alt+Maiusc+M: cattura o libera il mouse, e accende la modalità gioco se serve
+        if r.session.hotkey.swap(false, Ordering::SeqCst) && r.supports_game() && r.can_input {
+            let lock = !r.locked;
+            r.game |= lock;
+            r.set_locked(ctx, lock);
+        }
         // Tastiera: attiva solo con la finestra in primo piano
         let focused = ctx.input(|i| i.focused);
         input::CAPTURE.store(focused && r.can_input && r.texture.is_some(), Ordering::Relaxed);
         if r.focused && !focused {
+            r.set_locked(ctx, false);
             r.session.send(Msg::ReleaseAll);
             r.buttons = [false; 3];
             r.held.clear();
@@ -584,6 +917,7 @@ impl App {
 
         if let Some(reason) = end {
             input::CAPTURE.store(false, Ordering::Relaxed);
+            r.set_locked(ctx, false);
             if r.fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }

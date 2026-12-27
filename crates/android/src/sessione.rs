@@ -104,8 +104,11 @@ impl Sessione {
     fn ricevi(&mut self, ctx: &egui::Context) -> Option<String> {
         let mut chiusa = None;
         let eventi = std::mem::take(&mut *self.rete.events.lock().unwrap());
-        for evento in eventi {
+        // Dei fotogrammi interi arrivati insieme si disegna solo l'ultimo
+        let ultimo = eventi.iter().rposition(|e| matches!(e, Event::Frame(f) if f.is_full()));
+        for (n, evento) in eventi.into_iter().enumerate() {
             match evento {
+                Event::Frame(_) if ultimo.is_some_and(|u| n < u) => {}
                 Event::Frame(f) => {
                     let lato = [f.width, f.height];
                     if f.width.max(f.height) > ctx.input(|i| i.max_texture_side) {
@@ -125,13 +128,10 @@ impl Sessione {
                         }
                         if let Some(i) = self.immagine.as_mut() {
                             for p in f.patches {
-                                let pezzo = egui::ColorImage::from_rgb([p.w, p.h], &p.rgb);
-                                i.set_partial([p.x, p.y], pezzo, egui::TextureOptions::LINEAR);
+                                i.set_partial([p.x, p.y], p.image, egui::TextureOptions::LINEAR);
                             }
                         }
                     }
-                    // Va confermato comunque, altrimenti il PC smette di mandare
-                    self.rete.send(Msg::FrameAck);
                 }
                 Event::Monitors(elenco, attuale) => {
                     self.monitor = elenco;
@@ -146,6 +146,7 @@ impl Sessione {
                 Event::Waiting => self.in_attesa = true,
                 Event::Accepted => self.in_attesa = false,
                 Event::Hello(h) => self.remoto = Some(h),
+                Event::Trusted(_) | Event::Found(..) => {}
                 Event::Dir(..) => {}
                 Event::Closed(motivo) => chiusa = Some(motivo),
             }

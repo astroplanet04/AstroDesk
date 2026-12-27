@@ -1,73 +1,131 @@
 //! Video H.264 con OpenH264: codifica a bassa latenza e decodifica.
+//!
+//! La conversione BGRA -> I420 è fatta qui, in parallelo, e può ridurre la risoluzione:
+//! con meno pixel servono meno bit e la codifica costa meno, che conta su linee lente.
 
-use openh264::encoder::{
-    BitRate, Complexity, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
-    RateControlMode, UsageType,
+use eframe::egui::Color32;
+use openh264::formats::YUVSource;
+use openh264::OpenH264API;
+use openh264_sys2::{
+    videoFormatI420, videoFrameTypeIDR, ISVCEncoder, ISVCEncoderVtbl, SEncParamExt, SFrameBSInfo,
+    SSourcePicture, API, CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, DEBLOCKING_IDC_0, ENCODER_OPTION,
+    ENCODER_OPTION_BITRATE, ENCODER_OPTION_DATAFORMAT, ENCODER_OPTION_FRAME_RATE, ENCODER_OPTION_MAX_BITRATE,
+    ENCODER_OPTION_TRACE_LEVEL, LOW_COMPLEXITY, RC_BITRATE_MODE, SM_FIXEDSLCNUM_SLICE, SM_SINGLE_SLICE,
+    WELS_LOG_QUIET,
 };
-use openh264::formats::{BGRA8Source, RGB8Source, RGBSource, YUVBuffer, YUVSource};
-use openh264::{OpenH264API, Timestamp};
 use rayon::prelude::*;
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_void};
 use std::time::{Duration, Instant};
 
-/// Ogni quanto arriva un keyframe anche se nessuno lo chiede.
-const KEY_EVERY: Duration = Duration::from_secs(10);
-const FPS: f32 = 30.0;
+/// Keyframe di sicurezza: rari, perché su una linea lenta ognuno è un picco che si vede.
+/// Se il decoder perde il filo ne chiede uno lui.
+const KEY_EVERY: Duration = Duration::from_secs(120);
+/// Limiti di OpenH264 (livello 5.2).
+const MAX_SIDE: usize = 3840;
+const MAX_SHORT: usize = 2160;
 
-/// Codifica fotogrammi BGRA tutti della stessa dimensione.
+/// Codifica fotogrammi BGRA tutti della stessa dimensione, anche ridotti a una risoluzione più bassa.
 pub struct Encoder {
-    inner: H264Encoder,
-    yuv: YUVBuffer,
-    /// Larghezza originale, anche dispari: serve a trovare le righe nel BGRA.
-    stride: usize,
+    inner: Raw,
+    planes: Planes,
+    /// Dimensioni e larghezza riga (in pixel) del BGRA che arriva.
+    src: (usize, usize, usize),
+    /// Per ogni colonna e riga di arrivo: pixel di partenza e peso del successivo (0..=256).
+    cols: Vec<(u32, u32)>,
+    rows: Vec<(u32, u32)>,
     kbps: u32,
+    fps: u32,
+    /// fotogrammi al secondo detti a OpenH264 per il controllo del bitrate
+    fps_now: f32,
+    threads: u16,
     started: Instant,
     last_key: Option<Instant>,
     key_every: Duration,
 }
 
 impl Encoder {
-    /// Le dimensioni dispari perdono l'ultima riga o colonna. None sotto 16 pixel o oltre il 4K
-    /// (3840x2160, anche in verticale), che sono i limiti di OpenH264.
+    /// Stessa dimensione, 30 fotogrammi al secondo. Vedi [`Encoder::scaled`].
     pub fn new(width: usize, height: usize, bitrate_kbps: u32) -> Option<Self> {
-        let (w, h) = (width & !1, height & !1);
-        if w.min(h) < 16 || w.max(h) > 3840 || w.min(h) > 2160 {
+        Self::scaled(width, height, width, height, bitrate_kbps, 30)
+    }
+
+    /// Codifica un BGRA `width` x `height` a `out_w` x `out_h` (arrotondati a numeri pari).
+    /// None sotto 16 pixel o oltre il 4K (3840x2160, anche in verticale), i limiti di OpenH264.
+    pub fn scaled(
+        width: usize,
+        height: usize,
+        out_w: usize,
+        out_h: usize,
+        kbps: u32,
+        fps: u32,
+    ) -> Option<Self> {
+        let (w, h) = (out_w & !1, out_h & !1);
+        if w.min(h) < 16 || w.max(h) > MAX_SIDE || w.min(h) > MAX_SHORT || width < 2 || height < 2 {
             return None;
         }
+        let fps = fps.clamp(1, 240);
+        let threads = default_threads(w, h);
         Some(Self {
-            inner: create(bitrate_kbps)?,
-            yuv: YUVBuffer::new(w, h),
-            stride: width,
-            kbps: bitrate_kbps,
+            inner: Raw::new(w, h, kbps, fps as f32, threads)?,
+            planes: Planes::new(w, h),
+            src: (width & !1, height & !1, width),
+            cols: steps(width & !1, w),
+            rows: steps(height & !1, h),
+            kbps,
+            fps,
+            fps_now: fps as f32,
+            threads,
             started: Instant::now(),
             last_key: None,
             key_every: KEY_EVERY,
         })
     }
 
+    /// Dimensioni del video codificato.
+    pub fn output(&self) -> (usize, usize) {
+        (self.planes.w, self.planes.h)
+    }
+
+    /// Thread di OpenH264 (1 = nessun parallelismo). Vale solo prima del primo fotogramma.
+    pub fn set_threads(&mut self, n: u16) {
+        let n = n.clamp(1, 8);
+        if self.last_key.is_some() || n == self.threads {
+            return;
+        }
+        if let Some(raw) = Raw::new(self.planes.w, self.planes.h, self.kbps, self.fps_now, n) {
+            self.inner = raw;
+            self.threads = n;
+        }
+    }
+
     /// Dati Annex B e true se è un keyframe. None se `bgra` è troppo corto o la codifica fallisce.
     pub fn encode(&mut self, bgra: &[u8], force_key: bool) -> Option<(Vec<u8>, bool)> {
-        let (width, height) = self.yuv.dimensions();
-        if bgra.len() < self.stride * height * 4 {
+        let (sw, sh, stride) = self.src;
+        if bgra.len() < stride * (sh - 1) * 4 + sw * 4 {
             return None;
         }
-        self.yuv.read_bgra8(Bgra { data: bgra, width, height, stride: self.stride });
+        self.planes.fill(bgra, stride, (sw, sh), &self.cols, &self.rows);
         // Il primo fotogramma è già un keyframe
         if self.last_key.is_some_and(|t| force_key || t.elapsed() >= self.key_every) {
-            self.inner.force_intra_frame();
+            self.inner.force_key();
         }
-        let time = Timestamp::from_millis(self.started.elapsed().as_millis() as u64);
-        let stream = self.inner.encode_at(&self.yuv, time).ok()?;
-        let key = matches!(stream.frame_type(), FrameType::IDR);
-        let mut data = Vec::new();
-        stream.write_vec(&mut data);
-        if data.is_empty() {
-            return None;
-        }
+        let (data, key) = self.inner.encode(&self.planes, self.started.elapsed().as_millis() as i64)?;
         if key {
             self.last_key = Some(Instant::now());
         }
         Some((data, key))
+    }
+
+    /// Fotogrammi al secondo reali, per dividere bene il bitrate tra i fotogrammi: se ne arrivano
+    /// 30 invece di 60, ognuno può pesare il doppio. Ignora le piccole oscillazioni.
+    pub fn set_fps(&mut self, fps: f32) {
+        let mut fps = fps.round().clamp(10.0, self.fps as f32);
+        if (fps - self.fps_now).abs() < 5.0 {
+            return;
+        }
+        if self.inner.option(ENCODER_OPTION_FRAME_RATE, &mut fps) {
+            self.fps_now = fps;
+        }
     }
 
     /// Cambia il bitrate senza interrompere il video.
@@ -76,27 +134,39 @@ impl Encoder {
             return;
         }
         // Il massimo non può mai stare sotto il bitrate: l'ordine dipende dal verso
-        let steps = if kbps > self.kbps { [MAX_BITRATE, BITRATE] } else { [BITRATE, MAX_BITRATE] };
+        let steps = if kbps > self.kbps {
+            [ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_BITRATE]
+        } else {
+            [ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE]
+        };
         self.kbps = kbps;
-        let ok = self.last_key.is_some()
-            && steps.iter().all(|&option| {
-                let mut info = BitrateInfo { layer: 0, bps: bps(kbps) as c_int };
-                unsafe { self.inner.raw_api().set_option(option, (&raw mut info).cast()) == 0 }
-            });
-        // Non ancora avviato, o cambio rifiutato: un encoder nuovo riparte da un keyframe
+        let ok = steps.iter().all(|&option| {
+            let mut info = BitrateInfo { layer: 0, bps: bps(kbps) as c_int };
+            self.inner.option(option, &mut info)
+        });
+        // Cambio rifiutato: un encoder nuovo riparte da un keyframe
         if !ok {
-            if let Some(inner) = create(kbps) {
-                self.inner = inner;
+            if let Some(raw) = Raw::new(self.planes.w, self.planes.h, kbps, self.fps_now, self.threads) {
+                self.inner = raw;
                 self.last_key = None;
             }
         }
     }
 }
 
-// Da codec_app_def.h di OpenH264: il crate non esporta questi tipi
-const TRACE_LEVEL: c_int = 25;
-const BITRATE: c_int = 5;
-const MAX_BITRATE: c_int = 6;
+/// Thread per la codifica: uno ogni 1280x720 circa, mai più di metà dei core
+/// (sul PC che ospita un gioco la CPU serve anche al gioco). Le immagini piccole non ne hanno
+/// bisogno, e ogni fetta deve avere almeno qualche riga di macroblocchi (16 pixel).
+fn default_threads(w: usize, h: usize) -> u16 {
+    if w * h < 640 * 360 {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let wanted = (w * h).div_ceil(1280 * 720) + 1;
+    wanted.min(cores / 2).min(h / 16 / 4).clamp(1, 4) as u16
+}
+
+/// SBitrateInfo di codec_app_def.h: strato 0 (l'unico) e bit al secondo.
 #[repr(C)]
 struct BitrateInfo {
     layer: c_int,
@@ -108,64 +178,238 @@ fn bps(kbps: u32) -> u32 {
     kbps.clamp(50, 200_000) * 1000
 }
 
-fn create(kbps: u32) -> Option<H264Encoder> {
-    let config = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(bps(kbps)))
-        .rate_control_mode(RateControlMode::Bitrate)
-        // Un fotogramma saltato lascerebbe sul video un'immagine vecchia se poi lo schermo resta fermo
-        .skip_frames(false)
-        .max_frame_rate(FrameRate::from_hz(FPS))
-        // Il profilo "schermo" forza un keyframe a ogni cambio di scena, ed è più lento
-        .usage_type(UsageType::CameraVideoRealTime)
-        .scene_change_detect(false)
-        .complexity(Complexity::Low)
-        // I keyframe si decidono a tempo: a schermo fermo non si contano fotogrammi
-        .intra_frame_period(IntraFramePeriod::auto());
-    let mut encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config).ok()?;
-    // Il crate zittisce OpenH264 solo dopo l'avvio, che però scrive già un avviso
-    let mut quiet: c_int = 0;
-    unsafe { encoder.raw_api().set_option(TRACE_LEVEL, (&raw mut quiet).cast()) };
-    Some(encoder)
+/// OpenH264 usato direttamente. Il crate `openh264` avvia l'encoder con una sola fetta (quindi
+/// un solo thread) e cambiarle dopo passa da un reset interno poco collaudato: qui thread e fette
+/// ci sono dal primo fotogramma, come in WebRTC.
+struct Raw {
+    api: OpenH264API,
+    encoder: *mut ISVCEncoder,
+    vtable: ISVCEncoderVtbl,
+    info: Box<SFrameBSInfo>,
 }
 
-/// Vista sui pixel BGRA che salta la colonna in più delle larghezze dispari.
-struct Bgra<'a> {
-    data: &'a [u8],
-    width: usize,
-    height: usize,
-    stride: usize,
+// L'encoder non è legato al thread che lo crea: serve solo che lo usi uno alla volta (&mut).
+unsafe impl Send for Raw {}
+
+impl Raw {
+    fn new(w: usize, h: usize, kbps: u32, fps: f32, threads: u16) -> Option<Self> {
+        let api = OpenH264API::from_source();
+        let mut encoder: *mut ISVCEncoder = std::ptr::null_mut();
+        unsafe {
+            if api.WelsCreateSVCEncoder(&raw mut encoder) != 0 || encoder.is_null() || (*encoder).is_null() {
+                return None;
+            }
+            let raw = Self { vtable: **encoder, api, encoder, info: Box::default() };
+            // Senza, OpenH264 scrive avvisi sulla console già durante l'avvio
+            let mut quiet = WELS_LOG_QUIET as c_int;
+            raw.option(ENCODER_OPTION_TRACE_LEVEL, &mut quiet);
+            let mut p = SEncParamExt::default();
+            (raw.vtable.GetDefaultParams?)(raw.encoder, &raw mut p);
+            let bits = bps(kbps) as c_int;
+            p.iUsageType = CAMERA_VIDEO_REAL_TIME;
+            p.iPicWidth = w as c_int;
+            p.iPicHeight = h as c_int;
+            p.iTargetBitrate = bits;
+            p.iRCMode = RC_BITRATE_MODE;
+            p.fMaxFrameRate = fps;
+            // Un fotogramma saltato lascerebbe un'immagine vecchia se poi lo schermo resta fermo
+            p.bEnableFrameSkip = false;
+            p.iComplexityMode = LOW_COMPLEXITY;
+            // Il profilo "schermo" e il rilevamento dei cambi di scena forzano keyframe: solo a tempo
+            p.bEnableSceneChangeDetect = false;
+            p.uiIntraPeriod = 0;
+            p.eSpsPpsIdStrategy = CONSTANT_ID;
+            p.iMultipleThreadIdc = threads;
+            p.iSpatialLayerNum = 1;
+            p.iTemporalLayerNum = 1;
+            p.iLoopFilterDisableIdc = DEBLOCKING_IDC_0 as c_int;
+            let layer = &mut p.sSpatialLayers[0];
+            layer.iVideoWidth = w as c_int;
+            layer.iVideoHeight = h as c_int;
+            layer.fFrameRate = fps;
+            layer.iSpatialBitrate = bits;
+            layer.iMaxSpatialBitrate = bits;
+            // Una fetta per thread: OpenH264 lavora in parallelo solo su fette diverse
+            layer.sSliceArgument.uiSliceMode =
+                if threads > 1 { SM_FIXEDSLCNUM_SLICE } else { SM_SINGLE_SLICE };
+            layer.sSliceArgument.uiSliceNum = threads.into();
+            if (raw.vtable.InitializeExt?)(raw.encoder, &raw const p) != 0 {
+                return None;
+            }
+            let mut format = videoFormatI420 as c_int;
+            raw.option(ENCODER_OPTION_DATAFORMAT, &mut format).then_some(raw)
+        }
+    }
+
+    /// True se OpenH264 accetta l'opzione.
+    fn option<T>(&self, id: ENCODER_OPTION, value: &mut T) -> bool {
+        let Some(set) = self.vtable.SetOption else { return false };
+        unsafe { set(self.encoder, id, (value as *mut T).cast::<c_void>()) == 0 }
+    }
+
+    fn force_key(&self) {
+        if let Some(force) = self.vtable.ForceIntraFrame {
+            unsafe { force(self.encoder, true) };
+        }
+    }
+
+    fn encode(&mut self, planes: &Planes, millis: i64) -> Option<(Vec<u8>, bool)> {
+        let (sy, su, sv) = planes.strides();
+        let source = SSourcePicture {
+            iColorFormat: videoFormatI420 as c_int,
+            iStride: [sy as c_int, su as c_int, sv as c_int, 0],
+            // OpenH264 legge soltanto
+            pData: [
+                planes.y.as_ptr().cast_mut(),
+                planes.u.as_ptr().cast_mut(),
+                planes.v.as_ptr().cast_mut(),
+                std::ptr::null_mut(),
+            ],
+            iPicWidth: planes.w as c_int,
+            iPicHeight: planes.h as c_int,
+            uiTimeStamp: millis,
+            bPsnrY: false,
+            bPsnrU: false,
+            bPsnrV: false,
+        };
+        let encode = self.vtable.EncodeFrame?;
+        let info = &mut *self.info;
+        if unsafe { encode(self.encoder, &raw const source, info) } != 0 {
+            return None;
+        }
+        let mut data = Vec::with_capacity(info.iFrameSizeInBytes.max(0) as usize);
+        let layers = (info.iLayerNum.max(0) as usize).min(info.sLayerInfo.len());
+        for layer in &info.sLayerInfo[..layers] {
+            if layer.iNalCount <= 0 || layer.pNalLengthInByte.is_null() || layer.pBsBuf.is_null() {
+                continue;
+            }
+            // Le NAL di uno strato sono una dopo l'altra nello stesso buffer
+            let lengths =
+                unsafe { std::slice::from_raw_parts(layer.pNalLengthInByte, layer.iNalCount as usize) };
+            let total: usize = lengths.iter().map(|&n| n.max(0) as usize).sum();
+            data.extend_from_slice(unsafe { std::slice::from_raw_parts(layer.pBsBuf, total) });
+        }
+        // Fotogramma saltato dal controllo del bitrate: niente da mandare
+        (!data.is_empty()).then_some((data, info.eFrameType == videoFrameTypeIDR))
+    }
 }
 
-impl RGBSource for Bgra<'_> {
+impl Drop for Raw {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(uninit) = self.vtable.Uninitialize {
+                uninit(self.encoder);
+            }
+            self.api.WelsDestroySVCEncoder(self.encoder);
+        }
+    }
+}
+
+/// Per ogni pixel di arrivo: pixel di partenza a sinistra e peso (0..=256) di quello a destra.
+/// Campiona al centro del pixel, come un ridimensionamento bilineare.
+fn steps(from: usize, to: usize) -> Vec<(u32, u32)> {
+    (0..to)
+        .map(|i| {
+            if from == to {
+                return (i as u32, 0);
+            }
+            let pos = ((i as f64 + 0.5) * from as f64 / to as f64 - 0.5).clamp(0.0, (from - 1) as f64);
+            let base = pos.floor();
+            (base as u32, ((pos - base) * 256.0).round() as u32)
+        })
+        .collect()
+}
+
+/// Immagine I420: luminanza intera, colore a metà risoluzione.
+struct Planes {
+    w: usize,
+    h: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl Planes {
+    fn new(w: usize, h: usize) -> Self {
+        Self { w, h, y: vec![0; w * h], u: vec![128; w * h / 4], v: vec![128; w * h / 4] }
+    }
+
+    /// Converte (e ridimensiona) il BGRA, due righe alla volta su tutti i core.
+    fn fill(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        (sw, sh): (usize, usize),
+        cols: &[(u32, u32)],
+        rows: &[(u32, u32)],
+    ) {
+        let w = self.w;
+        let same = (sw, sh) == (self.w, self.h);
+        let at = |x: usize, y: usize| -> [i32; 3] {
+            let i = (y * stride + x) * 4;
+            [bgra[i + 2] as i32, bgra[i + 1] as i32, bgra[i] as i32]
+        };
+        let sample = |x: usize, y: usize| -> [i32; 3] {
+            if same {
+                return at(x, y);
+            }
+            let ((x0, fx), (y0, fy)) = (cols[x], rows[y]);
+            let (x0, y0) = (x0 as usize, y0 as usize);
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+            let (fx, fy) = (fx as i32, fy as i32);
+            std::array::from_fn(|k| {
+                let top = a[k] * (256 - fx) + b[k] * fx;
+                let bottom = c[k] * (256 - fx) + d[k] * fx;
+                (top * (256 - fy) + bottom * fy + 32768) >> 16
+            })
+        };
+        self.y
+            .par_chunks_exact_mut(w * 2)
+            .zip(self.u.par_chunks_exact_mut(w / 2))
+            .zip(self.v.par_chunks_exact_mut(w / 2))
+            .enumerate()
+            .for_each(|(j, ((luma, u), v))| {
+                let (top, bottom) = luma.split_at_mut(w);
+                for i in 0..w / 2 {
+                    let mut sum = [0i32; 3];
+                    for (dy, line) in [(0, &mut *top), (1, &mut *bottom)] {
+                        for dx in 0..2 {
+                            let [r, g, b] = sample(i * 2 + dx, j * 2 + dy);
+                            line[i * 2 + dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                            sum = [sum[0] + r, sum[1] + g, sum[2] + b];
+                        }
+                    }
+                    // BT.601 a gamma ridotta, come la conversione di ritorno nel decoder
+                    let [r, g, b] = sum.map(|c| (c + 2) >> 2);
+                    u[i] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    v[i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                }
+            });
+    }
+}
+
+impl YUVSource for Planes {
     fn dimensions(&self) -> (usize, usize) {
-        (self.width, self.height)
+        (self.w, self.h)
     }
 
-    fn pixel_f32(&self, x: usize, y: usize) -> (f32, f32, f32) {
-        let i = (y * self.stride + x) * 4;
-        (self.data[i + 2].into(), self.data[i + 1].into(), self.data[i].into())
-    }
-}
-
-impl RGB8Source for Bgra<'_> {
-    fn dimensions_padded(&self) -> (usize, usize) {
-        (self.stride, self.height)
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.w, self.w / 2, self.w / 2)
     }
 
-    fn rgb8_data(&self) -> &[u8] {
-        self.data
+    fn y(&self) -> &[u8] {
+        &self.y
     }
 
-    fn pixel_stride(&self) -> usize {
-        4
+    fn u(&self) -> &[u8] {
+        &self.u
     }
 
-    fn rgb_channel_offsets(&self) -> (usize, usize, usize) {
-        (2, 1, 0)
+    fn v(&self) -> &[u8] {
+        &self.v
     }
 }
-
-impl BGRA8Source for Bgra<'_> {}
 
 pub struct Decoder(openh264::decoder::Decoder);
 
@@ -174,40 +418,46 @@ impl Decoder {
         openh264::decoder::Decoder::new().ok().map(Self)
     }
 
-    /// Larghezza, altezza e pixel RGB. None se i dati sono rovinati o manca il keyframe iniziale:
-    /// in quel caso va chiesto un nuovo keyframe.
-    pub fn decode(&mut self, data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    /// Larghezza, altezza e pixel pronti per una texture. None se i dati sono rovinati o manca
+    /// il keyframe iniziale: in quel caso va chiesto un nuovo keyframe.
+    pub fn decode(&mut self, data: &[u8]) -> Option<(usize, usize, Vec<Color32>)> {
         // Per OpenH264 un pacchetto vuoto significa "fine del video"
         if data.is_empty() {
             return None;
         }
         let image = self.0.decode(data).ok()??;
         let (w, h) = image.dimensions();
-        let mut rgb = vec![0; w * h * 3];
-        if w % 8 == 0 {
-            image.write_rgb8(&mut rgb);
+        let mut pixels = vec![Color32::BLACK; w * h];
+        if w % 8 == 0 && h >= 2 {
+            // Color32 è #[repr(C)] su [u8; 4] (r, g, b, a): la conversione SIMD scrive direttamente lì
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), w * h * 4) };
+            image.write_rgba8(bytes);
         } else {
-            to_rgb(&image, w, &mut rgb);
+            to_rgba(&image, w, &mut pixels);
         }
-        Some((w, h, rgb))
+        Some((w, h, pixels))
     }
 }
 
-/// Come `write_rgb8`, che però è 4 volte più lento se la larghezza non è multipla di 8 (es. 1366).
-fn to_rgb(image: &impl YUVSource, w: usize, rgb: &mut [u8]) {
+/// YUV -> colori in parallelo, una riga per volta. Serve per le larghezze non multiple di 8
+/// (es. 1366), dove `write_rgba8` di OpenH264 perde la SIMD ed è molto più lento.
+fn to_rgba(image: &impl YUVSource, w: usize, out: &mut [Color32]) {
     let (sy, su, sv) = image.strides();
     let (py, pu, pv) = (image.y(), image.u(), image.v());
-    rgb.par_chunks_exact_mut(w * 3).enumerate().for_each(|(row, line)| {
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(row, line)| {
         let y = &py[row * sy..][..w];
-        let u = &pu[row / 2 * su..][..w / 2];
-        let v = &pv[row / 2 * sv..][..w / 2];
-        for (x, px) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let u = &pu[row / 2 * su..][..w.div_ceil(2)];
+        let v = &pv[row / 2 * sv..][..w.div_ceil(2)];
+        for (x, px) in line.iter_mut().enumerate() {
             // BT.601 a gamma ridotta, in virgola fissa a 16 bit
             let l = (y[x] as i32 - 16) * 76309 + 32768;
             let (cb, cr) = (u[x / 2] as i32 - 128, v[x / 2] as i32 - 128);
-            px[0] = ((l + 104597 * cr) >> 16).clamp(0, 255) as u8;
-            px[1] = ((l - 25675 * cb - 53279 * cr) >> 16).clamp(0, 255) as u8;
-            px[2] = ((l + 132201 * cb) >> 16).clamp(0, 255) as u8;
+            *px = Color32::from_rgb(
+                ((l + 104597 * cr) >> 16).clamp(0, 255) as u8,
+                ((l - 25675 * cb - 53279 * cr) >> 16).clamp(0, 255) as u8,
+                ((l + 132201 * cb) >> 16).clamp(0, 255) as u8,
+            );
         }
     });
 }
@@ -234,12 +484,12 @@ mod tests {
         out
     }
 
-    /// Errore medio per canale tra il BGRA di partenza (righe lunghe `stride`) e l'RGB decodificato.
-    fn error(bgra: &[u8], stride: usize, (w, h, rgb): &(usize, usize, Vec<u8>)) -> f64 {
+    /// Errore medio per canale tra il BGRA di partenza (righe lunghe `stride`) e l'immagine decodificata.
+    fn error(bgra: &[u8], stride: usize, (w, h, px): &(usize, usize, Vec<Color32>)) -> f64 {
         let mut sum = 0u64;
         for y in 0..*h {
             for x in 0..*w {
-                let (a, b) = (&bgra[(y * stride + x) * 4..], &rgb[(y * w + x) * 3..]);
+                let (a, b) = (&bgra[(y * stride + x) * 4..], px[y * w + x].to_array());
                 sum += (0..3).map(|c| a[2 - c].abs_diff(b[c]) as u64).sum::<u64>();
             }
         }
@@ -265,13 +515,26 @@ mod tests {
     }
 
     #[test]
+    fn colori_opachi_in_ordine_rgba() {
+        assert_eq!(std::mem::size_of::<Color32>(), 4);
+        assert_eq!(Color32::from_rgb(1, 2, 3).to_array(), [1, 2, 3, 255]);
+        for w in [640, 642] {
+            let src = frame(w, 64, 0);
+            let (data, _) = Encoder::new(w, 64, 4000).unwrap().encode(&src, false).unwrap();
+            let out = Decoder::new().unwrap().decode(&data).unwrap();
+            assert!(out.2.iter().all(|p| p.a() == 255), "{w}");
+            assert!(error(&src, w, &out) < 5.0, "{w}");
+        }
+    }
+
+    #[test]
     fn dimensioni_dispari() {
         for (w, h) in [(641, 361), (1367, 769), (17, 17), (101, 64)] {
             let src = frame(w, h, 0);
             let (data, _) = Encoder::new(w, h, 8000).unwrap().encode(&src, false).unwrap();
             let out = Decoder::new().unwrap().decode(&data).unwrap();
             assert_eq!((out.0, out.1), (w & !1, h & !1));
-            assert_eq!(out.2.len(), out.0 * out.1 * 3);
+            assert_eq!(out.2.len(), out.0 * out.1);
             let e = error(&src, w, &out);
             assert!(e < 8.0, "{w}x{h}: errore medio {e}");
         }
@@ -346,6 +609,60 @@ mod tests {
         for kbps in [0, u32::MAX, 1, 300_000] {
             enc.set_bitrate(kbps);
             assert!(enc.encode(&frame(w, h, 0), false).is_some(), "{kbps}");
+        }
+    }
+
+    #[test]
+    fn risoluzione_ridotta() {
+        // 1366x768 -> 960x540: come su una linea lenta
+        let (w, h) = (1366, 768);
+        let mut enc = Encoder::scaled(w, h, 961, 541, 3000, 60).unwrap();
+        assert_eq!(enc.output(), (960, 540));
+        let mut dec = Decoder::new().unwrap();
+        for n in 0..10 {
+            let src = frame(w, h, n);
+            let (data, _) = enc.encode(&src, false).unwrap();
+            let (ow, oh, px) = dec.decode(&data).unwrap();
+            assert_eq!((ow, oh), (960, 540));
+            // Confronto con il sorgente rimpicciolito a campione: niente righe spostate o colori sbagliati
+            let mut sum = 0u64;
+            for y in (0..oh).step_by(7) {
+                for x in (0..ow).step_by(7) {
+                    let (sx, sy) = (x * w / ow, y * h / oh);
+                    let a = &src[(sy * w + sx) * 4..];
+                    let b = px[y * ow + x].to_array();
+                    sum += (0..3).map(|c| a[2 - c].abs_diff(b[c]) as u64).sum::<u64>();
+                }
+            }
+            let count = (oh.div_ceil(7) * ow.div_ceil(7) * 3) as f64;
+            assert!((sum as f64 / count) < 12.0, "fotogramma {n}: {}", sum as f64 / count);
+        }
+        // Anche l'ingrandimento è ammesso, e la sola riduzione verticale
+        assert!(Encoder::scaled(320, 240, 640, 480, 1000, 30)
+            .unwrap()
+            .encode(&frame(320, 240, 0), false)
+            .is_some());
+        assert!(Encoder::scaled(640, 480, 640, 240, 1000, 30)
+            .unwrap()
+            .encode(&frame(640, 480, 0), false)
+            .is_some());
+    }
+
+    #[test]
+    fn piu_thread_stesso_video() {
+        let (w, h) = (1280, 720);
+        for threads in [1, 2, 4] {
+            let mut enc = Encoder::scaled(w, h, w, h, 4000, 60).unwrap();
+            enc.set_threads(threads);
+            let mut dec = Decoder::new().unwrap();
+            for n in 0..12 {
+                let src = frame(w, h, n);
+                let (data, key) = enc.encode(&src, false).unwrap();
+                // Cambiare le fette dopo il primo fotogramma non deve far ripartire il video
+                assert_eq!(key, n == 0, "{threads} thread, fotogramma {n}");
+                let out = dec.decode(&data).unwrap();
+                assert!(error(&src, w, &out) < 6.0, "{threads} thread, fotogramma {n}");
+            }
         }
     }
 

@@ -12,18 +12,24 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Pezzo di schermo già convertito, pronto da copiare nella texture in (x, y).
 pub struct Patch {
     pub x: usize,
     pub y: usize,
-    pub w: usize,
-    pub h: usize,
-    pub rgb: Vec<u8>,
+    pub image: eframe::egui::ColorImage,
 }
 
 pub struct Frame {
     pub width: usize,
     pub height: usize,
     pub patches: Vec<Patch>,
+}
+
+impl Frame {
+    /// Copre tutto lo schermo da solo (H.264): rende inutili quelli arrivati prima.
+    pub fn is_full(&self) -> bool {
+        self.patches.iter().any(|p| p.image.size == [self.width, self.height])
+    }
 }
 
 pub enum Event {
@@ -40,6 +46,10 @@ pub enum Event {
     Accepted,
     Hello(Hello),
     Chat(String),
+    /// il PC remoto dà l'accesso sempre attivo: chiave da conservare come password
+    Trusted(String),
+    /// risultati della ricerca `id`; true quando è finita
+    Found(u32, Vec<Hit>, bool),
     Closed(String),
 }
 
@@ -63,6 +73,46 @@ pub struct Session {
     pub link: &'static str,
     /// audio del PC remoto acceso
     sound: Arc<AtomicBool>,
+    /// premuto Ctrl+Alt+Maiusc+M: cattura o libera il mouse (modalità gioco)
+    pub hotkey: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Ctrl+Alt+Maiusc+M, come in Moonlight: cattura o libera il mouse senza toccare la barra,
+/// che con il puntatore catturato non si raggiunge. Il tasto M non arriva al PC remoto.
+#[derive(Default)]
+pub struct Hotkey {
+    held: std::collections::HashSet<u16>,
+    swallowed: bool,
+}
+
+impl Hotkey {
+    const M: u16 = 0x32;
+
+    /// True se il tasto va trattenuto; `hit` diventa true alla pressione della combinazione.
+    pub fn feed(&mut self, scan: u16, down: bool, hit: &mut bool) -> bool {
+        if down {
+            self.held.insert(scan);
+        } else {
+            self.held.remove(&scan);
+        }
+        if scan != Self::M {
+            return false;
+        }
+        let combo = self.held.contains(&0x1D)
+            && self.held.contains(&0x38)
+            && (self.held.contains(&0x2A) || self.held.contains(&0x36));
+        if down && combo {
+            *hit = !self.swallowed;
+            self.swallowed = true;
+            return true;
+        }
+        if !down && self.swallowed {
+            self.swallowed = false;
+            return true;
+        }
+        false
+    }
 }
 
 /// Un ID è composto da 9 cifre (spazi ammessi); il resto è un indirizzo IP o un nome.
@@ -139,7 +189,7 @@ fn decode(tile: &Tile, width: usize, height: usize) -> Option<Patch> {
         return None;
     }
     let rgb = d.decode().ok()?;
-    (rgb.len() == w * h * 3).then_some(Patch { x, y, w, h, rgb })
+    (rgb.len() == w * h * 3).then(|| Patch { x, y, image: eframe::egui::ColorImage::from_rgb([w, h], &rgb) })
 }
 
 impl Session {
@@ -148,8 +198,9 @@ impl Session {
         password: &str,
         relay: &str,
         download_dir: PathBuf,
-        wake: impl Fn() + Send + 'static,
+        wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let (writer, mut reader) = open(target, password, relay)?;
         let link = writer.kind();
         let sound = Arc::new(AtomicBool::new(false));
@@ -189,8 +240,9 @@ impl Session {
         // Ricezione e decodifica
         let (ev, al, cl) = (events.clone(), alive.clone(), clipboard.clone());
         let (pr, st) = (progress.clone(), stats.clone());
-        let (q, snd) = (queue.clone(), sound.clone());
+        let (q, snd, wk) = (queue.clone(), sound.clone(), wake.clone());
         thread::spawn(move || {
+            let wake = wk;
             let mut files = Receiver::new(download_dir);
             let mut video: Option<crate::video::Decoder> = None;
             let mut player: Option<crate::audio::Player> = None;
@@ -216,6 +268,8 @@ impl Session {
                             break "Dati video non validi".to_string();
                         }
                         let patches = tiles.iter().filter_map(|t| decode(t, width, height)).collect();
+                        // Conferma appena decodificato: l'host misura così la rete, non lo schermo
+                        let _ = q.send(Msg::FrameAck);
                         Event::Frame(Frame { width, height, patches })
                     }
                     Msg::Video { width, height, key, data } => {
@@ -226,13 +280,19 @@ impl Session {
                         if key || video.is_none() {
                             video = video.or_else(crate::video::Decoder::new);
                         }
-                        // il fotogramma va comunque confermato, anche se non si decodifica
                         let decoded = video.as_mut().and_then(|d| d.decode(&data));
+                        // Confermato subito, anche se non si decodifica: l'host regola il flusso
+                        // sul tempo di andata e ritorno, e il disegno non deve rallentarlo
+                        let _ = q.send(Msg::FrameAck);
                         match decoded {
-                            Some((w, h, rgb)) if rgb.len() == w * h * 3 => Event::Frame(Frame {
+                            Some((w, h, pixels)) if pixels.len() == w * h => Event::Frame(Frame {
                                 width: w,
                                 height: h,
-                                patches: vec![Patch { x: 0, y: 0, w, h, rgb }],
+                                patches: vec![Patch {
+                                    x: 0,
+                                    y: 0,
+                                    image: eframe::egui::ColorImage { size: [w, h], pixels },
+                                }],
                             }),
                             _ => {
                                 // perso il filo: chiede un keyframe, al massimo uno al secondo
@@ -240,7 +300,6 @@ impl Session {
                                     asked_key = Instant::now();
                                     let _ = q.send(Msg::RequestKeyframe);
                                 }
-                                let _ = q.send(Msg::FrameAck);
                                 continue;
                             }
                         }
@@ -266,6 +325,10 @@ impl Session {
                     Msg::Accepted => Event::Accepted,
                     Msg::Hello(h) => Event::Hello(h),
                     Msg::Chat(t) => Event::Chat(t.chars().take(4000).collect()),
+                    Msg::Trusted(token) if astro_protocol::parse_trust(&token).is_some() => {
+                        Event::Trusted(token)
+                    }
+                    Msg::Found { id, hits, done } => Event::Found(id, hits, done),
                     Msg::FileInFolder { path, size } => match files.start_in_folder(&path, size) {
                         Ok(()) => continue,
                         Err(e) => Event::Notice(format!("Impossibile salvare {path}: {e}")),
@@ -295,9 +358,7 @@ impl Session {
                         // Senza gli appunti di sistema (Android) il testo si ferma qui
                         *cl.lock().unwrap() = t.clone();
                         #[cfg(feature = "desktop")]
-                        if let Ok(mut c) = arboard::Clipboard::new() {
-                            let _ = c.set_text(t);
-                        }
+                        crate::clipboard::set(t);
                         continue;
                     }
                     _ => continue,
@@ -315,11 +376,10 @@ impl Session {
         let (al, cl, q) = (alive.clone(), clipboard.clone(), queue.clone());
         #[cfg(feature = "desktop")]
         thread::spawn(move || {
-            let Ok(mut clip) = arboard::Clipboard::new() else { return };
-            let mut last = clip.get_text().unwrap_or_default();
+            let mut last = crate::clipboard::get().unwrap_or_default();
             while al.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(500));
-                let Ok(text) = clip.get_text() else { continue };
+                let Some(text) = crate::clipboard::get() else { continue };
                 if text == last {
                     continue;
                 }
@@ -356,7 +416,8 @@ impl Session {
             }
         });
 
-        Ok(Self { writer, queue, events, alive, uploads, progress, stats, link, sound })
+        let hotkey = Arc::new(AtomicBool::new(false));
+        Ok(Self { writer, queue, events, alive, uploads, progress, stats, link, sound, hotkey, wake })
     }
 
     /// Accende o spegne l'audio del PC remoto.
@@ -375,10 +436,19 @@ impl Session {
 
     /// Canale su cui l'hook scrive i tasti: un thread li spedisce subito.
     pub fn key_sender(&self) -> Sender<(u16, bool, bool)> {
-        let (tx, rx) = channel();
-        let queue = self.queue.clone();
+        let (tx, rx) = channel::<(u16, bool, bool)>();
+        let (queue, hotkey, wake) = (self.queue.clone(), self.hotkey.clone(), self.wake.clone());
         thread::spawn(move || {
+            let mut combo = Hotkey::default();
             for (scan, extended, down) in rx {
+                let mut hit = false;
+                if combo.feed(scan, down, &mut hit) {
+                    if hit {
+                        hotkey.store(true, Ordering::SeqCst);
+                        wake();
+                    }
+                    continue;
+                }
                 if queue.send(Msg::Key { scan, extended, down }).is_err() {
                     break;
                 }

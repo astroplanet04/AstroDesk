@@ -27,7 +27,7 @@ fn first_frame(s: &Session) -> (usize, usize, usize) {
     wait("fotogramma", || {
         s.events.lock().unwrap().drain(..).find_map(|e| match e {
             Event::Frame(f) => {
-                let area = f.patches.iter().map(|p| p.w * p.h).sum();
+                let area = f.patches.iter().map(|p| p.image.size[0] * p.image.size[1]).sum();
                 Some((f.width, f.height, area))
             }
             _ => None,
@@ -44,16 +44,11 @@ fn received_dir() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("astrodesk-ricevuti-{}", std::process::id()))
 }
 
-/// Aspetta l'evento cercato confermando i fotogrammi nel frattempo.
+/// Aspetta l'evento cercato (i fotogrammi li conferma già il viewer appena decodificati).
 fn event<T>(s: &Session, what: &str, mut pick: impl FnMut(Event) -> Option<T>) -> T {
     wait(what, || {
         let list: Vec<Event> = s.events.lock().unwrap().drain(..).collect();
-        list.into_iter().find_map(|e| {
-            if matches!(e, Event::Frame(_)) {
-                s.send(Msg::FrameAck);
-            }
-            pick(e)
-        })
+        list.into_iter().find_map(&mut pick)
     })
 }
 
@@ -118,9 +113,15 @@ fn mouse_and_clipboard(s: &Session, w: i32, h: i32) {
         let (x, y) = cursor();
         ((x - w / 2).abs() <= 2 && (y - h / 2).abs() <= 2).then_some(())
     });
-    let mut clip = arboard::Clipboard::new().unwrap();
+    // Movimento relativo (mouse da gioco): l'accelerazione di Windows può cambiare i pixel esatti
+    s.send(Msg::MouseRelative { dx: 40, dy: 30 });
+    wait("mouse spostato", || {
+        let (x, y) = cursor();
+        (x > w / 2 + 5 && y > h / 2 + 5).then_some(())
+    });
+    // Attraverso il blocco comune: l'host legge gli appunti nello stesso processo
     s.send(Msg::Clipboard("appunti àè€".into()));
-    wait("appunti", || clip.get_text().is_ok_and(|t| t == "appunti àè€").then_some(()));
+    wait("appunti", || astrodesk::clipboard::get().is_some_and(|t| t == "appunti àè€").then_some(()));
 }
 
 #[test]
@@ -168,7 +169,9 @@ fn sessione_tramite_relay_e_diretta() {
     }
 
     if std::env::var_os("CI").is_some() {
-        mouse_and_clipboard(&s, w as i32, h as i32);
+        // Le dimensioni dello schermo, non del video: con poca banda il video può essere ridotto
+        let screen = astrodesk::capture::monitors()[0];
+        mouse_and_clipboard(&s, screen.w, screen.h);
     }
     wait("latenza", || (s.stats.lock().unwrap().ping_ms < 5000).then_some(()));
 
@@ -363,4 +366,71 @@ fn id_e_invito_senza_relay() {
     let broken = format!("{}X", &invite[..invite.len() - 2]);
     assert!(connect(&broken, &password, "").is_err());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn accesso_sempre_attivo_e_ricerca() {
+    // La configurazione si salva: mai in quella vera di chi lancia i test
+    let data = std::env::temp_dir().join(format!("astrodesk-dati-{}", astrodesk::config::new_id()));
+    std::env::set_var("ASTRODESK_DATA", &data);
+    let (host, relay, direct, dir) = start();
+    host.config.lock().unwrap().ask_approval = true;
+
+    // "Accetta sempre": il viewer riceve la chiave
+    let password = host.temp_password.lock().unwrap().clone();
+    let s = connect(&direct, &password, &relay).unwrap();
+    wait("richiesta", || host.pending_approval());
+    host.allow_always();
+    // `event` scarta gli altri eventi già arrivati: accettazione e chiave si guardano insieme
+    let (mut accepted, mut token) = (false, None);
+    event(&s, "accettata e chiave", |e| {
+        match e {
+            Event::Accepted => accepted = true,
+            Event::Trusted(t) => token = Some(t),
+            _ => {}
+        }
+        (accepted && token.is_some()).then_some(())
+    });
+    let token = token.unwrap();
+    assert!(token.starts_with(astro_protocol::TRUST_PREFIX));
+    assert_eq!(host.config.lock().unwrap().trusted.len(), 1);
+    // nel file c'è solo la versione cifrata
+    let saved = std::fs::read_to_string(data.join("config.json")).unwrap();
+    assert!(!saved.contains(token.rsplit(':').next().unwrap()));
+
+    // Ricerca nelle sottocartelle del PC remoto
+    let root = dir.join("cerca");
+    std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+    std::fs::write(root.join("a").join("b").join("Preventivo 2026.pdf"), b"pdf").unwrap();
+    std::fs::write(root.join("preventivo.txt"), b"").unwrap();
+    s.send(Msg::Search { id: 7, root: root.to_string_lossy().into(), query: "preventivo *.pdf".into() });
+    let mut hits = Vec::new();
+    event(&s, "risultati", |e| match e {
+        Event::Found(7, h, done) => {
+            hits.extend(h);
+            done.then_some(())
+        }
+        _ => None,
+    });
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].path.ends_with("Preventivo 2026.pdf") && hits[0].size == 3);
+    drop(s);
+    wait("fine", || host.active_session().is_none().then_some(()));
+
+    // Con la chiave si rientra senza conferma, anche dopo il cambio della password temporanea
+    let s = connect(&direct, &token, &relay).unwrap();
+    first_frame(&s);
+    assert!(host.pending_approval().is_none());
+    assert!(host.trusted_session.lock().unwrap().is_some());
+    assert!(host.config.lock().unwrap().trusted[0].last > 0);
+
+    // Revocata a sessione aperta: la sessione si chiude e la chiave non vale più
+    let id = host.config.lock().unwrap().trusted[0].id.clone();
+    host.revoke(&id);
+    event(&s, "chiusura", |e| matches!(e, Event::Closed(_)).then_some(()));
+    wait("fine", || host.active_session().is_none().then_some(()));
+    assert_eq!(failure(connect(&direct, &token, &relay)), "Password errata");
+    assert!(host.config.lock().unwrap().trusted.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(data);
 }

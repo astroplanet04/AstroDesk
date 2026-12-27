@@ -60,7 +60,11 @@ pub struct App {
     logo: egui::TextureHandle,
     tray: Option<tray::Tray>,
     update: update::Updater,
+    /// avvio nascosto: eframe mostra la finestra dopo il primo fotogramma, la si nasconde subito dopo
+    hide_at_start: bool,
 }
+
+pub use crate::BACKGROUND_ARG;
 
 pub fn window_options() -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
@@ -70,7 +74,11 @@ pub fn window_options() -> eframe::NativeOptions {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
         viewport = viewport.with_icon(icon);
     }
-    eframe::NativeOptions { viewport, ..Default::default() }
+    // Un solo fotogramma in coda verso lo schermo: con il valore predefinito (2) il video
+    // remoto arriverebbe a video fino a 16 ms più tardi a 60 Hz
+    let wgpu_options =
+        eframe::egui_wgpu::WgpuConfiguration { desired_maximum_frame_latency: Some(1), ..Default::default() };
+    eframe::NativeOptions { viewport, wgpu_options, ..Default::default() }
 }
 
 impl App {
@@ -107,7 +115,7 @@ impl App {
             host_chat_open: false,
             host_chat_draft: String::new(),
             host_chat_seen: 0,
-            autostart: system::autostart(),
+            autostart: refresh_autostart(),
             #[cfg(windows)]
             service_on: crate::service::is_installed(),
             #[cfg(windows)]
@@ -116,6 +124,7 @@ impl App {
             logo,
             tray: None,
             update: update::Updater::start(ctx),
+            hide_at_start: false,
         }
     }
 
@@ -149,7 +158,8 @@ impl App {
                 if crate::wan::is_invite(&target) {
                     self.target.clear();
                     self.last_password.clear();
-                    self.remote = Some(session::Remote::new(session, t("Codice di invito").into()));
+                    let title = t("Codice di invito").into();
+                    self.remote = Some(session::Remote::new(session, title, String::new()));
                     return;
                 }
                 let mut c = self.host.config.lock().unwrap();
@@ -158,10 +168,54 @@ impl App {
                 self.last_password.clear();
                 c.save();
                 let name = c.recents[0].name.clone();
-                self.remote =
-                    Some(session::Remote::new(session, if name.is_empty() { target } else { name }));
+                let title = if name.is_empty() { target.clone() } else { name };
+                self.remote = Some(session::Remote::new(session, title, target));
             }
-            Err(e) => self.message = Some((e.to_string(), true)),
+            Err(e) => {
+                // Chiave di accesso sempre attivo rifiutata: quel PC l'ha revocata
+                let revoked = std::mem::take(&mut self.last_password)
+                    .starts_with(astro_protocol::TRUST_PREFIX)
+                    && e.to_string() == "Password errata";
+                if revoked {
+                    let mut c = self.host.config.lock().unwrap();
+                    if let Some(r) = c.recents.iter_mut().find(|r| r.target == target) {
+                        r.secret.clear();
+                        r.trusted = false;
+                    }
+                    c.save();
+                    let text = t("Questo PC ha revocato l'accesso sempre attivo: inserisci la password");
+                    self.message = Some((text.into(), true));
+                    self.focus_password = true;
+                } else {
+                    self.message = Some((e.to_string(), true));
+                }
+            }
+        }
+    }
+
+    /// Salva nei recenti la chiave di accesso sempre attivo appena data dal PC remoto.
+    fn save_trust(&mut self) {
+        let Some(r) = self.remote.as_mut() else { return };
+        let Some(token) = r.trust.take() else { return };
+        if r.target.is_empty() {
+            return;
+        }
+        let mut c = self.host.config.lock().unwrap();
+        c.remember(&r.target, Some(&token));
+        c.save();
+    }
+
+    /// L'accesso sempre attivo funziona solo se AstroDesk è acceso: parte con il sistema
+    /// e chiudendo la finestra resta in background.
+    fn keep_running(&mut self) {
+        let mut c = self.host.config.lock().unwrap();
+        if !c.keep_in_tray {
+            c.keep_in_tray = true;
+            c.save();
+        }
+        drop(c);
+        if !self.autostart && system::set_autostart(true) {
+            self.autostart = true;
         }
     }
 
@@ -180,6 +234,13 @@ impl App {
                 if theme::primary(ui, true, t("Accetta")).clicked() {
                     self.host.decide(true);
                 }
+                let always = ui.button(t("Accetta sempre")).on_hover_text(t(
+                    "Questo dispositivo potrà ricollegarsi quando vuole senza conferma. AstroDesk partirà con il sistema e resterà attivo in background. Puoi revocarlo dalle impostazioni.",
+                ));
+                if always.clicked() {
+                    self.host.allow_always();
+                    self.keep_running();
+                }
                 if ui.button(t("Rifiuta")).clicked() {
                     self.host.decide(false);
                 }
@@ -191,6 +252,7 @@ impl App {
     /// Avviso sempre visibile mentre qualcuno controlla questo PC.
     fn controlled_banner(&mut self, ctx: &egui::Context) {
         let Some((who, time)) = self.host.active_session() else { return };
+        let who_for_trust = who.clone();
         let frame = egui::Frame::new().fill(theme::DANGER).inner_margin(egui::Margin::symmetric(20, 8));
         egui::TopBottomPanel::top("avviso").frame(frame).show_separator_line(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -199,9 +261,20 @@ impl App {
                     self.host.remote.lock().unwrap().as_ref().map(|h| h.name.clone()).unwrap_or_default();
                 let from = if name.is_empty() { who } else { format!("{name} ({who})") };
                 ui.label(fill("da {}, {}", &[&from, &theme::duration(time)]));
+                let trusted = self.host.trusted_session.lock().unwrap().is_some();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("Disconnetti")).clicked() {
                         self.host.kick();
+                    }
+                    if trusted {
+                        ui.label(theme::muted(t("Accesso sempre attivo")).color(egui::Color32::WHITE));
+                    } else if ui
+                        .button(t("Consenti sempre"))
+                        .on_hover_text(t("Potrà ricollegarsi quando vuole senza conferma"))
+                        .clicked()
+                    {
+                        self.host.trust_session(&who_for_trust);
+                        self.keep_running();
                     }
                     let total = self.host.chat.lock().unwrap().len();
                     if self.host_chat_open {
@@ -261,9 +334,29 @@ impl App {
         }
         let closing = ctx.input(|i| i.viewport().close_requested());
         // Durante una sessione di controllo la chiusura chiude davvero
-        if closing && self.tray.is_some() && self.remote.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            tray::hide(ctx);
+        if closing && self.remote.is_none() {
+            if self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                tray::hide(ctx);
+            } else if !self.host.config.lock().unwrap().trusted.is_empty() {
+                // Senza icona (Linux): con dispositivi fidati si riduce a icona invece di chiudere
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+    }
+
+    /// Avvio con il sistema: la finestra resta nascosta, AstroDesk aspetta le connessioni.
+    /// Senza icona nell'area di notifica la finestra si mostra ridotta a icona.
+    pub fn start_hidden(&mut self, ctx: &egui::Context) {
+        if self.host.config.lock().unwrap().keep_in_tray {
+            self.tray = tray::create(ctx, ICON);
+        }
+        if self.tray.is_some() {
+            self.watch_host(ctx);
+            self.hide_at_start = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
     }
 
@@ -285,13 +378,38 @@ impl App {
     }
 }
 
+/// Avvio automatico attivo? Quello delle versioni precedenti apriva la finestra: si riscrive
+/// (in un thread) con l'avvio nascosto. Gli altri restano com'erano.
+fn refresh_autostart() -> bool {
+    let on = system::autostart();
+    if on {
+        std::thread::spawn(|| {
+            if system::autostart_needs_update() {
+                system::set_autostart(true);
+            }
+        });
+    }
+    on
+}
+
 pub fn downloads() -> std::path::PathBuf {
     crate::config::home_dir().join("Downloads").join("AstroDesk")
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Primo fotogramma: la finestra non c'è ancora. Dal secondo eframe l'ha mostrata: via subito
+        if self.hide_at_start {
+            if ctx.cumulative_pass_nr() == 0 {
+                ctx.request_repaint();
+            } else {
+                self.hide_at_start = false;
+                tray::hide(ctx);
+            }
+        }
         self.poll_connection();
+        self.save_trust();
+        self.host.fill_trusted_name();
         self.tray_and_close(ctx);
         // Quando qualcuno si collega la finestra torna visibile: niente controllo di nascosto
         let controlled = self.host.active_session().is_some();

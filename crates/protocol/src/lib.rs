@@ -13,6 +13,11 @@ use std::time::Duration;
 pub const RELAY_PORT: u16 = 21117;
 pub const DIRECT_PORT: u16 = 21118;
 const MAGIC: &[u8; 5] = b"ADSK3";
+/// Inizio dell'handshake di un dispositivo fidato: segue il suo identificativo (8 byte).
+/// Un host che non lo conosce risponde "versione diversa", come per ogni altro "ADSK…".
+const TRUST_MAGIC: &[u8; 5] = b"ADSKT";
+/// Le password che iniziano così sono chiavi di un dispositivo fidato: "~t1:<id esadecimale>:<chiave>".
+pub const TRUST_PREFIX: &str = "~t1:";
 const MAX_PACKET: usize = 32 * 1024 * 1024;
 /// Se non arriva niente per questo tempo la connessione è considerata morta.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
@@ -173,6 +178,70 @@ pub enum Msg {
     /// il numero torna uguale nel Pong, per misurare la latenza
     Ping(u64),
     Pong(u64),
+    // Da qui in poi solo verso host che hanno "game1" tra i codec del loro Hello:
+    // le versioni precedenti chiuderebbero la connessione con un messaggio sconosciuto.
+    /// movimento relativo del mouse, per i giochi con il puntatore catturato
+    MouseRelative {
+        dx: i16,
+        dy: i16,
+    },
+    /// tasto del mouse senza spostare il puntatore (puntatore catturato)
+    Click {
+        button: u8,
+        down: bool,
+    },
+    /// host -> chi controlla, solo se il suo Hello ha `TRUST_CAPS`: chiave con cui questo
+    /// dispositivo potrà ricollegarsi quando vuole, senza conferma (vedi `TRUST_PREFIX`)
+    Trusted(String),
+    /// chi controlla -> host, solo se il suo Hello ha `SEARCH_CAPS`: cerca per nome sotto
+    /// `root` (vuoto = tutti i dischi). Una ricerca nuova, o con `query` vuota, ferma la precedente
+    Search {
+        id: u32,
+        root: String,
+        query: String,
+    },
+    /// host -> chi controlla: risultati trovati finora per la ricerca `id`
+    Found {
+        id: u32,
+        hits: Vec<Hit>,
+        done: bool,
+    },
+}
+
+/// Un file o una cartella trovati dalla ricerca: percorso completo sul PC remoto.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+/// Capacità nel campo `codecs` dell'Hello: l'host capisce `MouseRelative` e `Click`.
+pub const GAME_CAPS: &str = "game1";
+/// Chi controlla sa conservare la chiave di `Msg::Trusted`.
+pub const TRUST_CAPS: &str = "trust1";
+/// L'host sa cercare i file (`Msg::Search`).
+pub const SEARCH_CAPS: &str = "search1";
+/// Risultati al massimo per una ricerca.
+pub const SEARCH_LIMIT: usize = 1000;
+
+/// Chiave completa di un dispositivo fidato, da conservare come password.
+pub fn trust_token(id: &str, key: &str) -> String {
+    format!("{TRUST_PREFIX}{id}:{key}")
+}
+
+/// Identificativo (16 cifre esadecimali = 8 byte) e chiave, se `password` è una chiave fidata.
+pub fn parse_trust(password: &str) -> Option<([u8; 8], &str)> {
+    let rest = password.strip_prefix(TRUST_PREFIX)?;
+    let (id, key) = rest.split_once(':')?;
+    if id.len() != 16 || key.len() < 16 {
+        return None;
+    }
+    let mut out = [0u8; 8];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(id.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some((out, key))
 }
 
 fn bad(msg: &str) -> io::Error {
@@ -285,7 +354,11 @@ pub fn handshake_viewer<S: Stream + 'static>(
     let mut s: Box<dyn Stream> = Box::new(s);
     s.set_timeouts(Some(Duration::from_secs(15)), Some(Duration::from_secs(15)))?;
     let mut states = Vec::new();
-    let mut hello = MAGIC.to_vec();
+    // Un dispositivo fidato si presenta con il suo identificativo: l'host cerca la sua chiave
+    let (mut hello, password) = match parse_trust(password) {
+        Some((id, key)) => ([&TRUST_MAGIC[..], &id[..]].concat(), key),
+        None => (MAGIC.to_vec(), password),
+    };
     // Due tentativi paralleli: l'host accetta la password temporanea o quella fissa
     for _ in 0..2 {
         let (st, m) = Spake2::<Ed25519Group>::start_a(
@@ -342,16 +415,44 @@ pub fn handshake_host<S: Stream + 'static>(
     s: S,
     passwords: &[String],
 ) -> io::Result<(SecureWriter, SecureReader, usize)> {
+    handshake_host_trusted(s, passwords, |_| None).map(|(w, r, slot, _)| (w, r, slot))
+}
+
+/// Come `handshake_host`, ma accetta anche i dispositivi fidati: `trusted` dà la chiave di un
+/// identificativo. Il quarto valore è l'identificativo, se è entrato un dispositivo fidato.
+pub fn handshake_host_trusted<S: Stream + 'static>(
+    s: S,
+    passwords: &[String],
+    trusted: impl Fn(&[u8; 8]) -> Option<String>,
+) -> io::Result<(SecureWriter, SecureReader, usize, Option<[u8; 8]>)> {
     let mut s: Box<dyn Stream> = Box::new(s);
     s.set_timeouts(Some(Duration::from_secs(15)), Some(Duration::from_secs(15)))?;
-    let mut hello = [0u8; 5 + 66];
-    s.read_exact(&mut hello)?;
-    if &hello[..5] != MAGIC {
+    let mut magic = [0u8; 5];
+    s.read_exact(&mut magic)?;
+    let device = if &magic == TRUST_MAGIC {
+        let mut id = [0u8; 8];
+        s.read_exact(&mut id)?;
+        Some(id)
+    } else if &magic == MAGIC {
+        None
+    } else {
         // Stesso programma ma versione diversa: meglio dirlo
-        if hello.starts_with(b"ADSK") {
+        if magic.starts_with(b"ADSK") {
             let _ = s.write_all(&[3]);
         }
         return Err(bad("client non riconosciuto"));
+    };
+    let mut hello = [0u8; 66];
+    s.read_exact(&mut hello)?;
+    // Un dispositivo fidato prova la sua chiave nel secondo slot, al posto della password fissa;
+    // se è stato revocato lo slot resta con una password casuale e l'accesso fallisce
+    let mut passwords = passwords.to_vec();
+    if let Some(id) = &device {
+        passwords.truncate(1);
+        passwords.extend(trusted(id));
+        if passwords.len() < 2 {
+            passwords.resize(2, format!("{:032x}", OsRng.gen::<u128>()));
+        }
     }
     let mut reply = vec![0u8];
     let mut keys = Vec::new();
@@ -363,7 +464,7 @@ pub fn handshake_host<S: Stream + 'static>(
             &Identity::new(b"viewer"),
             &Identity::new(b"host"),
         );
-        let start = 5 + i * 33;
+        let start = i * 33;
         let shared = st.finish(&hello[start..start + 33]).map_err(|_| bad("handshake non valido"))?;
         keys.push(derive(&shared));
         reply.extend_from_slice(&m);
@@ -380,7 +481,7 @@ pub fn handshake_host<S: Stream + 'static>(
     ok.extend_from_slice(&keys[i][1]);
     s.write_all(&ok)?;
     let (w, r) = channel(s, &keys[i][3], &keys[i][2])?;
-    Ok((w, r, i))
+    Ok((w, r, i, device.filter(|_| i == 1)))
 }
 
 /// Legge una riga byte per byte: non deve consumare i dati che seguono.
@@ -439,6 +540,45 @@ mod tests {
         raw.write_all(&[20, 0, 0, 0]).unwrap();
         raw.write_all(&[9; 20]).unwrap();
         assert!(hr.recv().is_err());
+    }
+
+    #[test]
+    fn dispositivo_fidato_entra_con_la_sua_chiave() {
+        let token = trust_token("0123456789abcdef", "chiave-lunga-del-dispositivo");
+        let lookup = |id: &[u8; 8]| {
+            (id == &[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef])
+                .then(|| "chiave-lunga-del-dispositivo".into())
+        };
+        let (v, h) = pair();
+        let host = thread::spawn(move || handshake_host_trusted(h, &["temporanea".into()], lookup).unwrap());
+        let (mut vw, _) = handshake_viewer(v, &token).unwrap();
+        let (_, mut hr, slot, device) = host.join().unwrap();
+        assert_eq!((slot, device), (1, Some([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef])));
+        vw.send(&Msg::Ping(3)).unwrap();
+        assert!(matches!(hr.recv().unwrap(), Msg::Ping(3)));
+
+        // Revocato: la chiave non vale più, e neppure la password fissa al suo posto
+        let (v, h) = pair();
+        let host = thread::spawn(move || {
+            handshake_host_trusted(h, &["temporanea".into(), "chiave-lunga-del-dispositivo".into()], |_| None)
+                .is_err()
+        });
+        assert!(handshake_viewer(v, &token).is_err());
+        assert!(host.join().unwrap());
+
+        // La password temporanea resta valida anche per chi si presenta come fidato
+        let (v, h) = pair();
+        let host = thread::spawn(move || {
+            handshake_host_trusted(h, &["temporanea-lunga".into()], |_| None).unwrap().2
+        });
+        assert!(handshake_viewer(v, &trust_token("0123456789abcdef", "temporanea-lunga")).is_ok());
+        assert_eq!(host.join().unwrap(), 0);
+
+        // Un host vecchio legge 71 byte che iniziano con "ADSK" ma non sono MAGIC: risponde
+        // "versione diversa" (stesso ramo di `versione_diversa_segnalata`)
+        assert!(TRUST_MAGIC.starts_with(b"ADSK") && TRUST_MAGIC != MAGIC);
+        assert!(parse_trust("~t1:xyz:abc").is_none());
+        assert!(parse_trust("password normale").is_none());
     }
 
     #[test]

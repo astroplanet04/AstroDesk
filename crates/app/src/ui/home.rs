@@ -267,8 +267,11 @@ impl App {
             }
 
             let time = theme::ago(now().saturating_sub(recent.last));
-            let time =
-                if recent.secret.is_empty() { time } else { format!("{time}, {}", t("password salvata")) };
+            let time = match (recent.secret.is_empty(), recent.trusted) {
+                (true, _) => time,
+                (false, true) => format!("{time}, {}", t("accesso sempre attivo")),
+                (false, false) => format!("{time}, {}", t("password salvata")),
+            };
             let (title, note) = match recent.name.as_str() {
                 "" => (pretty(&recent.target), time),
                 name => (name.to_string(), format!("{}, {time}", pretty(&recent.target))),
@@ -285,10 +288,13 @@ impl App {
                         c.recents.retain(|r| r.target != recent.target);
                         c.save();
                     }
-                    if !recent.secret.is_empty() && ui.small_button(t("Dimentica password")).clicked() {
+                    let forget =
+                        if recent.trusted { t("Dimentica accesso") } else { t("Dimentica password") };
+                    if !recent.secret.is_empty() && ui.small_button(forget).clicked() {
                         let mut c = self.host.config.lock().unwrap();
                         if let Some(r) = c.recents.iter_mut().find(|r| r.target == recent.target) {
                             r.secret.clear();
+                            r.trusted = false;
                         }
                         c.save();
                     }

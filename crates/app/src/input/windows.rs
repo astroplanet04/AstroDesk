@@ -67,6 +67,13 @@ impl Injector {
         }
     }
 
+    /// Spostamento relativo: i giochi con input "raw" lo ricevono così com'è, senza accelerazione.
+    pub fn move_by(&self, dx: i32, dy: i32) {
+        if dx != 0 || dy != 0 {
+            mouse(dx, dy, 0, MOUSEEVENTF_MOVE);
+        }
+    }
+
     pub fn button(&mut self, button: u8, down: bool) {
         let flags = match (button, down) {
             (0, true) => MOUSEEVENTF_LEFTDOWN,

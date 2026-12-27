@@ -1,130 +1,189 @@
 <div align="center">
-  <img src="crates/app/assets/icon.png" width="96" alt="AstroDesk icon">
+  <img src="crates/app/assets/icon.png" width="112" alt="AstroDesk icon">
   <h1>AstroDesk</h1>
-  <p>Remote desktop for Windows, macOS and Linux with no session time limits and no server to run.</p>
+  <p><strong>Fast, private remote desktop. No accounts, no session limits, no server required.</strong></p>
+  <p>Control your Windows, macOS and Linux computers from anywhere with a 9-digit ID, or from your phone.<br>
+  The two PCs connect directly, encrypted end to end.</p>
 
 [![CI](https://github.com/astroplanet04/AstroDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/astroplanet04/AstroDesk/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/astroplanet04/AstroDesk)](https://github.com/astroplanet04/AstroDesk/releases/latest)
+[![Release](https://img.shields.io/github/v/release/astroplanet04/AstroDesk?color=ffb224)](https://github.com/astroplanet04/AstroDesk/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/astroplanet04/AstroDesk/total?color=4cc38a)](https://github.com/astroplanet04/AstroDesk/releases)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-3b4252)
+![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
+
+**[Download](https://github.com/astroplanet04/AstroDesk/releases/latest)** ·
+[Install guide](docs/INSTALL.md) ·
+[How it works](docs/ARCHITECTURE.md) ·
+[Self-hosted relay](docs/RELAY.md) ·
+[Changelog](CHANGELOG.md)
+
 </div>
 
-![AstroDesk controlling a remote PC](docs/images/session.jpg)
+![AstroDesk controlling a remote PC, with the remote file search open](docs/images/search.jpg)
 
-AstroDesk lets you see and control another computer running Windows, macOS or Linux, on the local network or from
-anywhere with a 9-digit ID. The two PCs find each other through the public BitTorrent DHT and connect directly, with
-no server in the middle. A relay you host yourself is optional. Traffic is encrypted end to end.
-There are no accounts. The interface is in English and Italian.
+## Why AstroDesk
+
+|     |     |
+| --- | --- |
+| 🔗 **Direct, with no server** | The PCs find each other on the public BitTorrent DHT and connect through their routers. Nothing to sign up for, nothing to host. A relay of your own is optional. |
+| 🔒 **Private by design** | SPAKE2 proves the password without ever sending it, then ChaCha20-Poly1305 encrypts everything. Not even a relay can read the session. |
+| 🎮 **Smooth on slow lines** | H.264 at up to 60 fps. The bitrate and resolution follow what the line really carries, so a DSL or FWA line gets a sharp, smaller picture instead of lag. Game mouse with raw relative movement. |
+| 🟢 **Always-on access** | Choose **Always allow** once: that device can reconnect at any time without anyone accepting. AstroDesk starts with the system and waits in the background. |
+| 📁 **Files, with search** | Drag and drop both ways, browse the remote disks, and search every subfolder of the remote PC by name. |
+| 💻 **Every desktop, plus Android** | Any combination works: a Mac controlling a Windows PC, a phone controlling a Linux box. English and Italian interface. |
 
 ## Features
 
-- Screen, mouse and keyboard control, including the Windows key, Alt+Tab and Ctrl+Alt+Del
-- H.264 video with DXGI capture on Windows, JPEG fallback; multiple monitors and three quality levels
-- Connect by ID with no server: discovery on the BitTorrent DHT and the local network, UPnP, QUIC with hole punching
-- Two-way invite codes for networks where discovery is not enough; optional self-hosted relay
-- Windows service for unattended access: UAC prompts, lock screen and connecting before login
-- The person at the controlled PC accepts or declines each connection made with the one-time password
-- Remote audio, chat, shared text clipboard
-- File and folder transfer both ways: drop them on the window, or browse the remote disks
-- Recent PCs with custom names and optional saved passwords, stored encrypted
-- Per-PC permissions for input, clipboard and files, which also apply to a session already open
-- Tray icon, live frame rate, bandwidth and latency
-- Built-in updates: a banner offers each new release, verified with SHA-256 before installing
-- Android app to control your computers from a phone
+**Control and video**
+- Screen, mouse and keyboard, including the Windows key, Alt+Tab and Ctrl+Alt+Del
+- H.264 at up to 60 fps with DXGI capture on Windows and a JPEG fallback; multiple monitors, three quality levels
+- Flow control modelled on WebRTC: no queue builds up on the line, so latency stays close to the network ping
+- Game mouse: the pointer is captured and raw movement is sent as relative input. Ctrl+Alt+Shift+M captures or releases it
+- Live frame rate, bandwidth, resolution and latency in the toolbar
+
+**Connecting**
+- 9-digit ID with no server: discovery on the BitTorrent DHT and the local network, UPnP, QUIC with hole punching
+- IP address on the local network
+- Two-way invite codes for networks where discovery is not enough
+- Optional self-hosted relay as the last resort
+
+**Unattended and always-on**
+- Always-on access per device: no confirmation, revocable at any moment from Settings
+- Starts hidden with the system and keeps running in the tray when you close the window
+- Windows service for the lock screen, UAC prompts and connecting before anyone signs in
+- Fixed password for unattended access; the one-time password asks the person at the PC every time
+
+**Files and everyday use**
+- File and folder transfer in both directions: drop them on the window or browse the remote disks
+- Remote file search: type to filter the open folder, press Enter to search all subfolders on the remote PC
+- Remote audio, chat and shared text clipboard
+- Recent PCs with custom names and saved passwords, stored encrypted
+- Per-PC permissions for input, clipboard and files, applied even to a session already open
+- Built-in updates, verified with SHA-256 before installing
 
 | Home | Settings |
 | --- | --- |
-| ![Home page](docs/images/home.jpg) | ![Settings page](docs/images/settings.jpg) |
+| ![Home page with ID, temporary password and recent PCs](docs/images/home.jpg) | ![Settings page](docs/images/settings.jpg) |
 
 ## Getting started
 
-1. Download AstroDesk from the [latest release](https://github.com/astroplanet04/AstroDesk/releases/latest) on both
-   computers. Any combination works, for example a Mac controlling a Windows PC.
+**1. Install AstroDesk on both computers** from the [latest release](https://github.com/astroplanet04/AstroDesk/releases/latest).
 
-   | System | Installer | Without installing |
-   | --- | --- | --- |
-   | Windows 10 and 11 | `AstroDesk-windows-x86_64-setup.exe` | `AstroDesk-windows-x86_64.exe` |
-   | macOS 11 or later | `AstroDesk-macos-universal.dmg` | `AstroDesk-macos-universal.zip` |
-   | Linux x86_64 | `AstroDesk-linux-amd64.deb` | `AstroDesk-linux-x86_64.AppImage` or `.tar.gz` |
-   | Android 8 or later (viewer only) | `AstroDesk-android-arm64.apk` | |
+| System | Installer | Without installing |
+| --- | --- | --- |
+| Windows 10 and 11 | `AstroDesk-windows-x86_64-setup.exe` | `AstroDesk-windows-x86_64.exe` |
+| macOS 11 or later | `AstroDesk-macos-universal.dmg` | `AstroDesk-macos-universal.zip` |
+| Linux x86_64 | `AstroDesk-linux-amd64.deb` | `AstroDesk-linux-x86_64.AppImage` or `.tar.gz` |
+| Android 8 or later (viewer only) | `AstroDesk-android-arm64.apk` | |
 
-   Step-by-step instructions, including the first-start warnings, are in [INSTALL.md](docs/INSTALL.md).
+The apps are not signed by Microsoft or Apple, so SmartScreen and Gatekeeper warn the first time.
+[INSTALL.md](docs/INSTALL.md) shows how to get past them, and every download can be checked against
+`SHA256SUMS.txt` in the release.
 
-2. On the PC you want to control, read the ID and the temporary password.
-3. On the other PC, enter the address and the password, then press **Connect**. With the one-time password the person
-   at the controlled PC is asked to accept.
+**2. On the PC you want to control**, read its ID and temporary password on the home page.
 
-**On the same network**, use the IP address of the PC. Allow AstroDesk on private networks if Windows
-Firewall asks.
+**3. On the other PC**, enter the ID and the password and press **Connect**. The person at the controlled PC is asked
+to accept.
 
-**Over the internet**, use the 9-digit ID. No setup is needed: the controlled PC announces itself on the public
-BitTorrent DHT under a hash of its ID, the other PC looks it up, and the two open a direct link through their routers
-(UDP hole punching, plus UPnP when the router allows it). The first connection takes a few seconds.
+### How the PCs reach each other
 
-Some networks block direct links, typically when **both** PCs are behind carrier-grade NAT (many mobile networks).
-Then try an **invite code**: the controlled PC shows it under **Invite code**, the other PC pastes it in the address
-field, and if it does not connect within a few seconds it shows a **reply code** to send back. When nothing direct
-works, a [relay](docs/RELAY.md) set under **Settings** on both PCs still connects them.
+- **Same network:** use the PC's IP address. Allow AstroDesk on private networks if Windows Firewall asks.
+- **Over the internet:** use the 9-digit ID. The controlled PC announces itself on the BitTorrent DHT under a hash of
+  its ID, the other PC looks it up, and the two open a direct link through their routers (UDP hole punching, plus
+  UPnP when the router allows it). The first connection takes a few seconds.
+- **Strict networks**, typically when *both* PCs are behind carrier-grade NAT (many mobile networks): open
+  **Invite code** on the controlled PC and paste it in the address field of the other one. If it does not connect
+  within a few seconds, send back the **reply code** it shows.
+- **When nothing direct works**, a [relay](docs/RELAY.md) set under **Settings** on both PCs still connects them. It
+  only forwards encrypted bytes.
 
-**Unattended access** (Windows): set a fixed password and switch on **Service for unattended access** in Settings. The
-service keeps AstroDesk reachable at the lock screen, in UAC prompts and before anyone signs in.
+### Always-on access
 
-The apps are not signed by Microsoft or Apple, so Windows SmartScreen and macOS Gatekeeper show a warning the first
-time (see [INSTALL.md](docs/INSTALL.md)). You can check every download against `SHA256SUMS.txt` in the release.
+For your own computers, or someone you help often:
 
-### macOS permissions
+1. Connect once with the temporary password.
+2. On the controlled PC, choose **Always allow** in the request, or **Always allow** in the red banner during a session.
+3. From then on, that device reconnects from **Recent** with one click, at any time, without anyone accepting.
 
-To be controlled, a Mac needs two permissions in **System Settings > Privacy & Security**: **Screen Recording** (to show
-the screen) and **Accessibility** (for mouse and keyboard). macOS asks for them the first time someone connects; restart
-AstroDesk after granting them. Controlling other computers from a Mac needs no permission.
+The controlled PC gives that device its own random key, stored encrypted on both sides; the temporary password still
+changes after every session. AstroDesk switches on **Start with the system** and **Keep running in the notification
+area**, so it starts hidden and keeps waiting when you close the window. Every trusted device is listed under
+**Settings > Always-on access**, where **Revoke** removes it and ends its session if it is connected. To also reach a
+Windows PC at the lock screen and before sign-in, switch on the service as well.
 
-### Linux notes
+### Finding remote files
+
+Open **Files** during a session. Typing in the search box filters the open folder at once; press **Enter** (or the
+magnifier) to search the folder and every subfolder on the remote PC. Each result shows its folder: folders open
+with a click, files download like any other. Several words must all appear in the name, and `*` and `?` work as in
+File Explorer, for example `*.pdf` or `invoice 2026`.
+
+<details>
+<summary><strong>macOS permissions</strong></summary>
+
+To be controlled, a Mac needs two permissions in **System Settings > Privacy & Security**: **Screen Recording** (to
+show the screen) and **Accessibility** (for mouse and keyboard). macOS asks for them the first time someone connects;
+restart AstroDesk after granting them. Controlling other computers from a Mac needs no permission.
+</details>
+
+<details>
+<summary><strong>Linux notes</strong></summary>
 
 - Controlling other computers works on X11 and Wayland.
 - Being controlled works fully in an **X11** session. On Wayland the screen is shared through the system dialog, but
   most compositors block simulated mouse and keyboard, so choose an "on Xorg" session at login if you need control.
+- There is no tray icon on Linux: with trusted devices, closing the window minimizes AstroDesk instead of quitting.
 - The build needs glibc 2.39 and PipeWire 1.0 or newer: Ubuntu 24.04, Debian 13, Fedora 40 or later.
+</details>
 
 ## Security
 
-- The password never crosses the network. Both sides prove they know it with SPAKE2, then encrypt everything with
-  ChaCha20-Poly1305.
-- Five wrong passwords block new attempts for 60 seconds.
-- With the one-time password the controlled PC asks before letting anyone in.
-- The controlled PC brings its window to the front and shows a red banner with a disconnect button for the whole session.
-- P2P reveals each PC's public IP address to the other one, and anyone who knows a PC's ID can look up its public
-  IP on the DHT. Switch P2P off in Settings to hide it; the ID then works only through a relay.
-- On Windows the fixed password is stored encrypted with DPAPI. On macOS and Linux it is in a config file only your user can read.
+- **The password never crosses the network.** Both sides prove they know it with SPAKE2, then encrypt everything with
+  ChaCha20-Poly1305. A relay sees only encrypted bytes and cannot test passwords offline.
+- **Five wrong passwords** block new attempts for 60 seconds.
+- **You stay in charge.** With the one-time password the controlled PC asks before letting anyone in, and for the whole
+  session it shows its window with a red banner and a **Disconnect** button.
+- **Always-on keys are per device**, about 230 bits long, and can be revoked at any time. The handshake reveals only
+  the device's random identifier, never the key.
+- **Secrets are stored encrypted:** fixed password, saved passwords and always-on keys use DPAPI on Windows; on macOS
+  and Linux they are in a config file only your user can read.
+- **P2P reveals each PC's public IP** to the other one, and anyone who knows a PC's ID can look up its public IP on the
+  DHT. Switch P2P off in Settings to hide it; the ID then works only through a relay.
 
 Only control PCs you own or have permission to access. The code has not had an independent security audit. See
 [SECURITY.md](SECURITY.md) to report a problem and [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the protocol.
 
 ## Limitations
 
+- Video is encoded on the CPU (OpenH264), not on the graphics card as in Parsec or Sunshine. 1080p at 60 fps needs a
+  recent 4-core processor; slower PCs get a lower resolution.
 - There is no iOS app: Apple only allows installing apps signed with a paid developer account.
 - The Android app can control other computers but cannot be controlled.
 - UAC prompts, the lock screen and Ctrl+Alt+Del need the Windows service; macOS and Linux have no equivalent.
 - Audio is captured only on Windows hosts. Linux hosts need an ALSA monitor input, macOS hosts are not supported.
 - The Windows key cannot be captured when controlling from macOS or Linux. Use the **Actions** menu instead.
 - With the Windows service on, files sent to the PC are saved in `C:\Users\Public\Downloads\AstroDesk`.
+- Remote search stops after 1,000 results or 90 seconds, and skips the Recycle Bin and other system folders.
 
-## Building
+## Building from source
 
 You need a stable [Rust](https://rustup.rs) toolchain. On Linux also install the development packages listed in
 `.github/workflows/ci.yml`.
 
 ```sh
-cargo build --release      # target/release/astrodesk.exe and astro-relay.exe
-cargo test                 # end-to-end tests: relay, host and viewer on the local PC
+cargo build --release      # target/release/astrodesk(.exe) and astro-relay(.exe)
+cargo test                 # includes end-to-end tests: relay, host and viewer on this PC
 ```
 
 | Path | Contents |
 | --- | --- |
-| `crates/app` | Desktop app: capture, input, host, viewer and interface |
+| `crates/app` | Desktop app: capture, input, video, host, viewer and interface |
+| `crates/protocol` | Messages, handshake and encrypted channel |
+| `crates/relay` | Optional relay server |
 | `crates/android` | Android viewer |
 | `packaging` | Windows installer, Linux packages and macOS bundle files |
-| `crates/protocol` | Messages, handshake and encrypted channel |
-| `crates/relay` | Relay server |
 | `deploy` | systemd unit for the relay |
-| `docs` | Installation, architecture and relay guides |
+| `docs` | [Installation](docs/INSTALL.md), [architecture](docs/ARCHITECTURE.md) and [relay](docs/RELAY.md) guides |
 
 ## License
 

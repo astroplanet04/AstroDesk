@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.6.0 - 2026-12-27
+
+### Added
+- **Flow control for slow lines:** the controlled PC measures how long each frame takes to be confirmed and lowers the
+  bitrate as soon as a queue builds up, then raises it slowly, as WebRTC does. DSL and FWA lines get a picture that
+  fits them instead of a growing delay. The starting bitrate comes from the first keyframe, so a fast line reaches
+  its ceiling within seconds and a slow one is not flooded at the start
+- **Adaptive resolution:** with little bandwidth the video drops to 900p, 720p, 540p or 360p and comes back when the
+  line allows. The quality levels now set only the ceiling (4, 10 or 25 Mbit/s; 720p, 1080p or native)
+- **Game mouse:** captures the pointer and sends raw relative movement, for first-person games. Ctrl+Alt+Shift+M
+  captures or releases it
+- The video resolution is shown next to the frame rate
+- **Always-on access:** choose **Always allow** when someone connects (or during the session) and that device can
+  reconnect at any time without confirmation, with its own revocable key. Trusted devices are listed in Settings with
+  **Revoke**. AstroDesk then starts hidden with the system and keeps running in the tray when the window is closed
+- **Remote file search:** the Files panel filters the open folder while you type, and Enter searches every subfolder
+  on the remote PC; `*` and `?` work as wildcards
+- `game_probe` example: host and viewer through a simulated slow line, with `ADSK_FAKE_SCREEN` (synthetic moving
+  scene) and `ADSK_FLOW_DEBUG`
+
+### Changed
+- Up to 60 fps instead of 30. The encoder uses up to 4 threads and the conversion to I420 runs on all cores: a 1080p
+  frame takes about 15 ms instead of 30 on a Ryzen 5 7520U. When the CPU cannot keep 60 fps the resolution drops a step
+- Capture runs on its own thread and keeps only the newest frame; the capture asks Windows for high GPU priority, as
+  Sunshine does, so a game using the GPU does not stall it
+- The viewer confirms each frame right after decoding instead of after drawing, and shows only the newest frame when
+  several arrive together; decoding converts colours with SIMD straight into the texture
+- One frame queued towards the screen instead of two
+- Keyframes every 2 minutes instead of every 10 seconds: on a slow line each one is a visible spike
+- Start with the system now opens AstroDesk hidden in the tray (`--background`); older autostart entries are updated
+- README rewritten
+
+### Fixed
+- The "Download folder" hint in the remote files panel is translated
+- Heap corruption (crash `0xc0000374`) when two threads read or wrote the clipboard at the same time, as host and
+  viewer do in the same process: clipboard access is now serialized
+
 ## 1.5.0 - 2026-12-25
 
 ### Added

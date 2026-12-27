@@ -16,6 +16,28 @@ pub struct Recent {
     /// password salvata, cifrata come quella fissa (vuota = non salvata)
     #[serde(default)]
     pub secret: String,
+    /// la password salvata è la chiave di accesso sempre attivo data da quel PC
+    #[serde(default)]
+    pub trusted: bool,
+}
+
+/// Dispositivo a cui questo PC ha dato l'accesso sempre attivo: entra senza conferma con la
+/// sua chiave, finché non viene revocato.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct TrustedDevice {
+    /// 16 cifre esadecimali, mandate in chiaro all'inizio dell'handshake
+    pub id: String,
+    pub name: String,
+    /// secondi dal 1970
+    pub added: u64,
+    /// ultimo accesso (0 = mai)
+    pub last: u64,
+    /// chiave in chiaro: solo in memoria
+    #[serde(skip_serializing)]
+    pub key: String,
+    /// la stessa chiave cifrata come la password fissa
+    pub secret: String,
 }
 
 impl Recent {
@@ -55,6 +77,8 @@ pub struct Config {
     pub keep_in_tray: bool,
     /// tentare il collegamento diretto P2P (rivela l'IP pubblico all'altro PC)
     pub p2p: bool,
+    /// dispositivi con accesso sempre attivo
+    pub trusted: Vec<TrustedDevice>,
 }
 
 impl Default for Config {
@@ -76,6 +100,7 @@ impl Default for Config {
             language: String::new(),
             keep_in_tray: true,
             p2p: true,
+            trusted: Vec::new(),
         }
     }
 }
@@ -183,6 +208,11 @@ impl Config {
         if !cfg.fixed_secret.is_empty() {
             cfg.fixed_password = reveal(&cfg.fixed_secret).unwrap_or_default();
         }
+        for d in &mut cfg.trusted {
+            d.key = reveal(&d.secret).unwrap_or_default();
+        }
+        // Una chiave che non si apre (file copiato da un altro utente) non serve a nessuno
+        cfg.trusted.retain(|d| d.key.len() >= 16 && d.id.len() == 16);
         if cfg.id.len() != 9 || !cfg.id.bytes().all(|b| b.is_ascii_digit()) {
             cfg.id = new_id();
         }
@@ -190,8 +220,16 @@ impl Config {
         cfg
     }
 
-    pub fn save(&mut self) {
+    /// Cifra i segreti nei campi che finiscono nel file.
+    fn seal_secrets(&mut self) {
         self.fixed_secret = protect(&self.fixed_password);
+        for d in &mut self.trusted {
+            d.secret = protect(&d.key);
+        }
+    }
+
+    pub fn save(&mut self) {
+        self.seal_secrets();
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
         // Prima un file temporaneo: un'interruzione non lascia la configurazione a metà
@@ -211,10 +249,34 @@ impl Config {
     /// `password`: Some = salvala, None = lascia com'era.
     pub fn remember(&mut self, target: &str, password: Option<&str>) {
         let old = self.recents.iter().position(|r| r.target == target).map(|i| self.recents.remove(i));
-        let (name, old_secret) = old.map(|r| (r.name, r.secret)).unwrap_or_default();
+        let (name, old_secret, old_trusted) = old.map(|r| (r.name, r.secret, r.trusted)).unwrap_or_default();
+        let trusted = password.map_or(old_trusted, |p| p.starts_with(astro_protocol::TRUST_PREFIX));
         let secret = password.map(protect).unwrap_or(old_secret);
-        self.recents.insert(0, Recent { target: target.into(), name, last: now(), secret });
+        self.recents.insert(0, Recent { target: target.into(), name, last: now(), secret, trusted });
         self.recents.truncate(MAX_RECENTS);
+    }
+
+    /// Nuovo dispositivo fidato; ritorna la chiave completa da consegnargli.
+    pub fn add_trusted(&mut self, name: &str) -> String {
+        const CHARS: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let id = format!("{:016x}", OsRng.gen::<u64>());
+        // 40 caratteri da 56: oltre 230 bit, impossibili da indovinare
+        let key: String = (0..40).map(|_| CHARS[OsRng.gen_range(0..CHARS.len())] as char).collect();
+        let token = astro_protocol::trust_token(&id, &key);
+        let name = name.trim().chars().take(80).collect();
+        self.trusted.push(TrustedDevice { id, name, added: now(), last: 0, key, secret: String::new() });
+        token
+    }
+
+    /// Chiave del dispositivo fidato con questo identificativo.
+    pub fn trusted_key(&self, id: &[u8; 8]) -> Option<String> {
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        self.trusted.iter().find(|d| d.id == hex).map(|d| d.key.clone())
+    }
+
+    /// Identificativo di una chiave completa (quella data con `add_trusted`).
+    pub fn trusted_id(token: &str) -> Option<String> {
+        astro_protocol::parse_trust(token).map(|(id, _)| id.iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -241,6 +303,33 @@ mod tests {
             serde_json::from_str(r#"{"id":"123456789","fixed_password":"vecchia-pw"}"#).unwrap();
         assert_eq!(old.fixed_password, "vecchia-pw");
         assert!(old.allow_input);
+    }
+
+    #[test]
+    fn dispositivi_fidati() {
+        let mut c = Config::default();
+        let token = c.add_trusted("  Portatile di Astro  ");
+        let id = Config::trusted_id(&token).unwrap();
+        let (raw, key) = astro_protocol::parse_trust(&token).unwrap();
+        assert_eq!(c.trusted_key(&raw).as_deref(), Some(key));
+        assert_eq!(
+            (c.trusted[0].id.as_str(), c.trusted[0].name.as_str()),
+            (id.as_str(), "Portatile di Astro")
+        );
+        assert!(c.trusted_key(&[0; 8]).is_none());
+        // la chiave non finisce mai in chiaro nel file
+        c.seal_secrets();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains(key));
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(reveal(&back.trusted[0].secret).as_deref(), Some(key));
+        // nei recenti la chiave si riconosce
+        c.remember("123456789", Some(&token));
+        assert!(c.recents[0].trusted);
+        c.remember("123456789", None);
+        assert!(c.recents[0].trusted);
+        c.remember("123456789", Some("password-normale"));
+        assert!(!c.recents[0].trusted);
     }
 
     #[test]

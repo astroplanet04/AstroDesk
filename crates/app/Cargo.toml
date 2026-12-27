@@ -55,6 +55,8 @@ socket2 = "0.6"
 igd-next = { version = "0.18", optional = true }
 # video H.264 (compila OpenH264 dai sorgenti, licenza BSD)
 openh264 = "0.9"
+# parametri avanzati di OpenH264 (fette e thread), non esposti dal crate
+openh264-sys2 = { version = "0.9", default-features = false }
 # audio del PC remoto
 cpal = "0.16"
 # connessione diretta p2p su QUIC

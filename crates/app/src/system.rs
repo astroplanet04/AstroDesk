@@ -47,42 +47,80 @@ fn bring_to_front() {
 #[cfg(not(windows))]
 fn bring_to_front() {}
 
-/// Mostra (in primo piano) o nasconde la finestra principale.
+/// Mostra (in primo piano) o nasconde la finestra principale di questo processo.
 #[cfg(windows)]
 pub fn show_window(visible: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE};
-    if visible {
-        return bring_to_front();
-    }
-    let title: Vec<u16> = "AstroDesk".encode_utf16().chain([0]).collect();
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE};
+    let Some(window) = own_window() else { return };
     unsafe {
-        let window = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !window.is_null() {
+        if visible {
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+        } else {
             ShowWindow(window, SW_HIDE);
         }
     }
+}
+
+/// La finestra "AstroDesk" di questo processo. Per titolo soltanto si potrebbe prendere quella
+/// di un'altra copia (con un'altra cartella dati, come nei test).
+#[cfg(windows)]
+fn own_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> i32 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, &mut pid);
+        if pid != std::process::id() {
+            return 1;
+        }
+        let mut title = [0u16; 32];
+        let n = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&title[..n]) == "AstroDesk" {
+            *(found as *mut HWND) = window;
+            return 0;
+        }
+        1
+    }
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe { EnumWindows(Some(each), &mut found as *mut HWND as LPARAM) };
+    (!found.is_null()).then_some(found)
 }
 
 #[cfg(windows)]
 mod autorun {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
-    fn reg(args: &[&str]) -> bool {
+    fn reg_output(args: &[&str]) -> Option<String> {
         use std::os::windows::process::CommandExt;
         std::process::Command::new("reg")
             .args(args)
             .creation_flags(0x0800_0000) // niente finestra console
             .output()
-            .is_ok_and(|o| o.status.success())
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    fn reg(args: &[&str]) -> bool {
+        reg_output(args).is_some()
     }
 
     pub fn get() -> bool {
         reg(&["query", RUN_KEY, "/v", "AstroDesk"])
     }
 
+    /// Comando registrato, se c'è.
+    pub fn command() -> Option<String> {
+        reg_output(&["query", RUN_KEY, "/v", "AstroDesk"])
+    }
+
     pub fn set(on: bool, exe: &str) -> bool {
         if on {
-            reg(&["add", RUN_KEY, "/v", "AstroDesk", "/d", &format!("\"{exe}\""), "/f"])
+            let command = format!("\"{exe}\" {}", crate::BACKGROUND_ARG);
+            reg(&["add", RUN_KEY, "/v", "AstroDesk", "/d", &command, "/f"])
         } else {
             reg(&["delete", RUN_KEY, "/v", "AstroDesk", "/f"])
         }
@@ -109,6 +147,10 @@ mod autorun {
         file().exists()
     }
 
+    pub fn command() -> Option<String> {
+        std::fs::read_to_string(file()).ok()
+    }
+
     pub fn set(on: bool, exe: &str) -> bool {
         let path = file();
         if !on {
@@ -120,12 +162,16 @@ mod autorun {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
                  \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n\
                  <key>Label</key><string>com.astroplanet04.astrodesk</string>\n\
-                 <key>ProgramArguments</key><array><string>{exe}</string></array>\n\
-                 <key>RunAtLoad</key><true/>\n</dict></plist>\n"
+                 <key>ProgramArguments</key><array><string>{exe}</string><string>{arg}</string></array>\n\
+                 <key>RunAtLoad</key><true/>\n</dict></plist>\n",
+                arg = crate::BACKGROUND_ARG
             )
         } else {
             let exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("[Desktop Entry]\nType=Application\nName=AstroDesk\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+            format!(
+                "[Desktop Entry]\nType=Application\nName=AstroDesk\nExec=\"{exe}\" {}\nX-GNOME-Autostart-enabled=true\n",
+                crate::BACKGROUND_ARG
+            )
         };
         path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
             && std::fs::write(&path, text).is_ok()
@@ -134,6 +180,11 @@ mod autorun {
 
 pub fn autostart() -> bool {
     autorun::get()
+}
+
+/// L'avvio automatico c'è ma è di una versione che apriva la finestra: va riscritto.
+pub fn autostart_needs_update() -> bool {
+    autorun::command().is_some_and(|c| !c.contains(crate::BACKGROUND_ARG))
 }
 
 pub fn set_autostart(on: bool) -> bool {

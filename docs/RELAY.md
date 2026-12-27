@@ -73,6 +73,16 @@ The direct path does not open when:
 A direct connection shows each PC the public IP address of the other. This happens before the password is checked, so
 anyone who knows the ID of a PC that is online can learn its IP address.
 
+## Bandwidth and games
+
+The relay forwards the encrypted stream as it is: it cannot read it, so it cannot compress or re-encode it either.
+Each session through the relay uses as much of the server's bandwidth as the video, in both directions of the
+server's link: by default up to 10 Mbit/s, 25 Mbit/s at the *Sharp* level. The controlled PC lowers the bitrate by
+itself when the path is slow, through the relay as well, so a small VPS is not overwhelmed; it only lowers the quality.
+
+For games, the relay adds the distance to the server to the latency. Pick a server close to both PCs, or leave the relay
+empty and let the direct path work. See [Video and flow control](ARCHITECTURE.md#video-and-flow-control).
+
 ## Limits
 
 The UDP side answers only for sessions opened over TCP, for at most 30 seconds, with up to 2000 at a time. Anything else is

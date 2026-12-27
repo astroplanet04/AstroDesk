@@ -2,7 +2,7 @@
 //! collegamento dell'interfaccia all'agent. Quando il servizio è attivo fa lui da host e la
 //! finestra si limita a mostrarne lo stato e a passargli le impostazioni.
 
-use crate::config::Config;
+use crate::config::{Config, TrustedDevice};
 use crate::host::{AgentCmd, Host};
 use crate::service::{self, AgentSettings, IpcClient, IpcEvent, IpcRequest};
 use astro_protocol::Hello;
@@ -100,6 +100,17 @@ fn handle(host: &Arc<Host>, request: IpcRequest) -> Option<IpcEvent> {
             c.direct = s.direct;
             c.direct_port = s.direct_port;
             c.p2p = s.p2p;
+            // I fidati li decide l'utente; l'ultimo accesso visto qui si conserva
+            let old = std::mem::take(&mut c.trusted);
+            c.trusted = s
+                .trusted
+                .into_iter()
+                .map(|(id, name, key)| {
+                    let last = old.iter().find(|d| d.id == id).map_or(0, |d| d.last);
+                    let added = old.iter().find(|d| d.id == id).map_or_else(crate::config::now, |d| d.added);
+                    TrustedDevice { id, name, added, last, key, secret: String::new() }
+                })
+                .collect();
             c.save();
             drop(c);
             if relay_changed {
@@ -119,6 +130,10 @@ fn handle(host: &Arc<Host>, request: IpcRequest) -> Option<IpcEvent> {
             let _ = host.invite_reply(&code);
             None
         }
+        IpcRequest::Trust { token } => {
+            host.deliver_trust(token, false);
+            None
+        }
     }
 }
 
@@ -133,6 +148,7 @@ fn settings(c: &Config) -> AgentSettings {
         direct: c.direct,
         direct_port: c.direct_port,
         p2p: c.p2p,
+        trusted: c.trusted.iter().map(|d| (d.id.clone(), d.name.clone(), d.key.clone())).collect(),
     }
 }
 
@@ -187,6 +203,7 @@ pub fn link(host: Arc<Host>, wake: impl Fn() + Send + 'static) {
                     AgentCmd::NewPassword => IpcRequest::NewPassword,
                     AgentCmd::Chat(text) => IpcRequest::Chat { text },
                     AgentCmd::Reply(code) => IpcRequest::InviteReply { code },
+                    AgentCmd::Trust(token) => IpcRequest::Trust { token },
                 };
                 c.send(request);
             }

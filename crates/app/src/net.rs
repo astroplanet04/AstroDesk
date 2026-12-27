@@ -56,7 +56,17 @@ pub fn my_hello() -> Hello {
         name,
         os: os.into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        codecs: vec!["h264".into(), "jpeg".into()],
+        codecs: caps(),
         audio: crate::audio::available(),
     }
+}
+
+/// Codec e capacità annunciati nell'Hello. Accesso sempre attivo e ricerca dei file solo nella
+/// versione per computer: l'app Android non conserva chiavi e non fa da host.
+fn caps() -> Vec<String> {
+    let mut caps = vec!["h264".into(), "jpeg".into(), astro_protocol::GAME_CAPS.into()];
+    if cfg!(feature = "desktop") {
+        caps.extend([astro_protocol::TRUST_CAPS.into(), astro_protocol::SEARCH_CAPS.into()]);
+    }
+    caps
 }

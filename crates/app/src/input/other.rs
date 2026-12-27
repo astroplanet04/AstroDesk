@@ -38,6 +38,13 @@ impl Injector {
         }
     }
 
+    /// Spostamento relativo, per i giochi con il puntatore catturato.
+    pub fn move_by(&mut self, dx: i32, dy: i32) {
+        if let Some(e) = self.enigo.as_mut().filter(|_| dx != 0 || dy != 0) {
+            let _ = e.move_mouse(dx, dy, Coordinate::Rel);
+        }
+    }
+
     pub fn button(&mut self, button: u8, down: bool) {
         let b = match button {
             0 => Button::Left,

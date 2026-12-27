@@ -76,6 +76,10 @@ pub mod icon {
     pub const MONITOR: &str = "\u{E7F4}";
     #[cfg(not(windows))]
     pub const MONITOR: &str = "🖥";
+    #[cfg(windows)]
+    pub const SEARCH: &str = "\u{E721}";
+    #[cfg(not(windows))]
+    pub const SEARCH: &str = "🔍";
 }
 
 pub fn semibold(size: f32) -> FontId {

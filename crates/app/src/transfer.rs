@@ -1,6 +1,6 @@
 //! Trasferimento file, uguale nelle due direzioni, ed elenco delle cartelle.
 
-use astro_protocol::{Entry, Msg, SecureWriter};
+use astro_protocol::{Entry, Hit, Msg, SecureWriter, SEARCH_LIMIT};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,10 @@ use std::sync::Mutex;
 
 const CHUNK: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 5000;
+/// Limiti di una ricerca: profondità, cartelle lette e durata.
+const SEARCH_DEPTH: usize = 32;
+const SEARCH_DIRS: usize = 500_000;
+const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(90);
 
 struct Incoming {
     file: File,
@@ -289,4 +293,150 @@ pub fn list_dir(path: &str) -> io::Result<Vec<Entry>> {
         .collect();
     list.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
     Ok(list)
+}
+
+/// Cerca per nome sotto `root` (vuoto = tutti i dischi), in ampiezza: prima i risultati vicini.
+/// `query`: parole che devono comparire tutte nel nome, senza badare alle maiuscole; `*` e `?`
+/// funzionano come in Esplora file (`*.pdf`). I collegamenti a cartelle non si seguono.
+/// `emit` riceve i risultati a gruppi, con true all'ultimo; `going` false ferma la ricerca.
+pub fn search(root: &str, query: &str, going: &dyn Fn() -> bool, emit: &mut dyn FnMut(Vec<Hit>, bool)) {
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+    let starts = if root.is_empty() { roots() } else { vec![root.to_string()] };
+    let mut queue: VecDeque<(PathBuf, usize)> = starts.into_iter().map(|r| (PathBuf::from(r), 0)).collect();
+    let started = Instant::now();
+    let mut last = Instant::now();
+    let (mut batch, mut found, mut dirs) = (Vec::new(), 0usize, 0usize);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if terms.is_empty() || found >= SEARCH_LIMIT || dirs >= SEARCH_DIRS || started.elapsed() > SEARCH_TIME
+        {
+            break;
+        }
+        if !going() {
+            return;
+        }
+        dirs += 1;
+        let Ok(list) = std::fs::read_dir(&dir) else { continue };
+        for entry in list.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            // metadati della voce stessa: un collegamento resta un collegamento
+            let Ok(meta) = entry.metadata() else { continue };
+            let is_dir = meta.is_dir();
+            if found < SEARCH_LIMIT && name_matches(&name.to_lowercase(), &terms) {
+                let path = entry.path().to_string_lossy().into_owned();
+                batch.push(Hit { path, dir: is_dir, size: if is_dir { 0 } else { meta.len() } });
+                found += 1;
+            }
+            if is_dir && !is_link(&meta) && depth < SEARCH_DEPTH && !skip_dir(&name) {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+        if !batch.is_empty() && (last.elapsed() >= Duration::from_millis(250) || batch.len() >= 200) {
+            emit(std::mem::take(&mut batch), false);
+            last = Instant::now();
+        }
+    }
+    emit(batch, true);
+}
+
+/// Tutte le parole nel nome (già in minuscolo); con `*` o `?` la parola descrive il nome intero.
+pub fn name_matches(name: &str, terms: &[String]) -> bool {
+    terms.iter().all(|t| if t.contains(['*', '?']) { glob(name, t) } else { name.contains(t.as_str()) })
+}
+
+/// `*` = qualunque sequenza, `?` = un carattere. Senza ricorsione: torna all'ultimo `*`.
+fn glob(name: &str, pattern: &str) -> bool {
+    let (n, p): (Vec<char>, Vec<char>) = (name.chars().collect(), pattern.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while i < n.len() {
+        if j < p.len() && (p[j] == '?' || p[j] == n[i]) {
+            i += 1;
+            j += 1;
+        } else if j < p.len() && p[j] == '*' {
+            star = Some(j);
+            mark = i;
+            j += 1;
+        } else if let Some(s) = star {
+            j = s + 1;
+            mark += 1;
+            i = mark;
+        } else {
+            return false;
+        }
+    }
+    p[j..].iter().all(|&c| c == '*')
+}
+
+/// Collegamento simbolico o, su Windows, giunzione: seguirli porterebbe a giri infiniti.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Cartelle di sistema enormi o inaccessibili, dove nessuno cerca i propri file.
+fn skip_dir(name: &str) -> bool {
+    cfg!(windows)
+        && ["$Recycle.Bin", "System Volume Information", "WinSxS"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn criteri_di_ricerca() {
+        let t = |q: &str| q.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(name_matches("fattura marzo 2026.pdf", &t("fattura 2026")));
+        assert!(!name_matches("fattura marzo.pdf", &t("fattura 2026")));
+        assert!(name_matches("foto.jpeg", &t("*.jp?g")));
+        assert!(!name_matches("foto.jpeg.txt", &t("*.jp?g")));
+        assert!(
+            name_matches("abc", &t("a*")) && name_matches("abc", &t("*")) && name_matches("abc", &t("a*c"))
+        );
+        assert!(!name_matches("abc", &t("a*d")) && !name_matches("ab", &t("a?c")));
+        assert!(glob("aaab", "*a*b") && !glob("", "?"));
+    }
+
+    #[test]
+    fn cerca_nelle_sottocartelle() {
+        let root = std::env::temp_dir().join(format!("astrodesk-cerca-{}", std::process::id()));
+        let deep = root.join("uno").join("due").join("Tre");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("Relazione finale.docx"), b"x").unwrap();
+        std::fs::write(deep.join("relazione bozza.docx"), b"xyz").unwrap();
+        std::fs::write(deep.join("altro.txt"), b"").unwrap();
+        let (mut hits, mut finals) = (Vec::new(), 0);
+        search(&root.to_string_lossy(), "RELAZIONE .docx", &|| true, &mut |h, done| {
+            hits.extend(h);
+            finals += done as u32;
+        });
+        assert_eq!(finals, 1);
+        let names: Vec<_> = hits.iter().map(|h| Path::new(&h.path).file_name().unwrap().to_owned()).collect();
+        // in ampiezza: prima quello vicino
+        assert_eq!(names, ["Relazione finale.docx", "relazione bozza.docx"]);
+        assert_eq!(hits[1].size, 3);
+        // le cartelle si trovano anche loro
+        let mut dirs = Vec::new();
+        search(&root.to_string_lossy(), "tre", &|| true, &mut |h, _| dirs.extend(h));
+        assert!(dirs.len() == 1 && dirs[0].dir);
+        // fermata: niente risultati, e niente ultimo gruppo
+        let mut calls = 0;
+        search(&root.to_string_lossy(), "relazione", &|| false, &mut |_, _| calls += 1);
+        assert_eq!(calls, 0);
+        // query vuota: finisce subito
+        let mut done = false;
+        search(&root.to_string_lossy(), "  ", &|| true, &mut |h, d| done = d && h.is_empty());
+        assert!(done);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

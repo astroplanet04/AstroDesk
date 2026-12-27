@@ -85,7 +85,8 @@ fn gesti_e_testo_arrivano_al_pc() {
 
     let limite = Instant::now() + Duration::from_secs(15);
     let mut avvio = Vec::new();
-    while !avvio.iter().any(|m: &String| m == "FrameAck") {
+    // La conferma parte appena il fotogramma è decodificato, anche prima che l'interfaccia lo mostri
+    while !avvio.iter().any(|m: &String| m == "FrameAck") || !tel.app.in_sessione() {
         assert!(Instant::now() < limite, "nessuna conferma del fotogramma: {avvio:?}");
         tel.giro(vec![]);
         std::thread::sleep(Duration::from_millis(10));

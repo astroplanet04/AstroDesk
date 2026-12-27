@@ -236,6 +236,12 @@ const TEXTS: &[(&str, &str)] = &[
     // sessione
     ("Disconnetti", "Disconnect"),
     ("Solo visione", "View only"),
+    ("Mouse da gioco", "Game mouse"),
+    ("Mouse catturato: Ctrl+Alt+Maiusc+M per liberarlo", "Mouse captured: Ctrl+Alt+Shift+M to release it"),
+    (
+        "Cattura il puntatore e manda movimenti relativi, come vogliono i giochi in prima persona. Ctrl+Alt+Maiusc+M lo cattura o lo libera.",
+        "Captures the pointer and sends relative movement, as first-person games expect. Ctrl+Alt+Shift+M captures or releases it.",
+    ),
     ("Schermo {}", "Screen {}"),
     ("Schermo {} ({} x {})", "Screen {} ({} x {})"),
     ("Qualità: {}", "Quality: {}"),
@@ -371,7 +377,67 @@ const TEXTS: &[(&str, &str)] = &[
         "Computer unreachable (off, offline, wrong ID or P2P disabled)",
     ),
     ("ID non valido", "Invalid ID"),
-    ("Annulla", "Cancel"),
+    ("Annulla", "Cancel"),    // accesso sempre attivo
+    ("Accetta sempre", "Always allow"),
+    (
+        "Questo dispositivo potrà ricollegarsi quando vuole senza conferma. AstroDesk partirà con il sistema e resterà attivo in background. Puoi revocarlo dalle impostazioni.",
+        "This device will be able to reconnect at any time without asking. AstroDesk will start with the system and keep running in the background. You can revoke it in the settings.",
+    ),
+    ("Accesso sempre attivo", "Always-on access"),
+    ("accesso sempre attivo", "always-on access"),
+    ("Consenti sempre", "Always allow"),
+    ("Potrà ricollegarsi quando vuole senza conferma", "It will be able to reconnect at any time without asking"),
+    (
+        "Accesso sempre attivo: potrai ricollegarti a questo PC senza conferma",
+        "Always-on access: you can reconnect to this computer without asking",
+    ),
+    (
+        "Questo PC ha revocato l'accesso sempre attivo: inserisci la password",
+        "This computer revoked the always-on access: enter the password",
+    ),
+    ("Aggiorna AstroDesk per usare l'accesso sempre attivo", "Update AstroDesk to use always-on access"),
+    ("Dimentica accesso", "Forget access"),
+    (
+        "Nessun dispositivo. Quando qualcuno chiede di collegarsi scegli «Accetta sempre»: potrà tornare quando vuole senza conferma.",
+        "No devices. When someone asks to connect, choose “Always allow”: they can come back at any time without asking.",
+    ),
+    ("aggiunto {}", "added {}"),
+    ("ultimo accesso {}", "last access {}"),
+    ("Dispositivo senza nome", "Unnamed device"),
+    ("Revoca", "Revoke"),
+    ("Dovrà di nuovo inserire la password", "It will have to enter the password again"),
+    (
+        "AstroDesk parte con il sistema e chiudendo la finestra resta attivo in background: questi dispositivi possono collegarsi in qualunque momento.",
+        "AstroDesk starts with the system and keeps running in the background when you close the window: these devices can connect at any time.",
+    ),
+    ("Con AstroDesk chiuso questi dispositivi non possono collegarsi.", "While AstroDesk is closed these devices cannot connect."),
+    ("Resta sempre attivo", "Keep running"),
+    (
+        "Per collegarti anche prima dell'accesso a Windows attiva il servizio qui sotto.",
+        "To connect even before signing in to Windows, turn on the service below.",
+    ),
+    // ricerca dei file remoti
+    ("Cerca nei dischi", "Search the drives"),
+    ("Cerca in questa cartella", "Search this folder"),
+    ("Cerca anche nelle sottocartelle", "Search subfolders too"),
+    (
+        "Invio: cerca anche in tutte le sottocartelle. * e ? come in Esplora file.",
+        "Enter: search all subfolders too. * and ? work as in File Explorer.",
+    ),
+    (
+        "Il PC remoto ha una versione che cerca solo nella cartella aperta.",
+        "The remote computer runs a version that only searches the open folder.",
+    ),
+    ("Nessun elemento con questo nome in questa cartella.", "Nothing with this name in this folder."),
+    ("Ricerca in corso: {}", "Searching: {}"),
+    ("Nessun risultato", "No results"),
+    ("Primi {} risultati", "First {} results"),
+    ("1 risultato", "1 result"),
+    ("{} risultati", "{} results"),
+    ("Chiudi i risultati", "Close results"),
+    ("Ferma la ricerca", "Stop searching"),
+    ("tutti i dischi", "all drives"),
+    ("«{}» in {}", "“{}” in {}"),
 ];
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Pagina delle impostazioni. Gli interruttori si applicano subito.
 
-use super::i18n::t;
+use super::i18n::{fill, t};
 use super::theme::{self, icon, muted};
 use super::{App, Page};
 use crate::system;
@@ -154,6 +154,8 @@ impl App {
         }
         drop(c);
 
+        self.trusted_devices(ui);
+
         section(ui, t("Sistema"));
         {
             let mut c = self.host.config.lock().unwrap();
@@ -198,5 +200,92 @@ impl App {
         self.service_switch(ui);
         ui.add_space(16.0);
         ui.label(muted(format!("AstroDesk {}", env!("CARGO_PKG_VERSION"))).small());
+    }
+}
+
+impl App {
+    /// Dispositivi con accesso sempre attivo: entrano senza conferma finché non li revochi.
+    fn trusted_devices(&mut self, ui: &mut egui::Ui) {
+        section(ui, t("Accesso sempre attivo"));
+        let devices = self.host.config.lock().unwrap().trusted.clone();
+        if devices.is_empty() {
+            ui.add(
+                egui::Label::new(muted(t(
+                    "Nessun dispositivo. Quando qualcuno chiede di collegarsi scegli «Accetta sempre»: potrà tornare quando vuole senza conferma.",
+                )))
+                .wrap(),
+            );
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for d in &devices {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::hover());
+            let mut line = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(&d.id)
+                    .max_rect(rect.shrink2(egui::vec2(4.0, 4.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            line.label(RichText::new(icon::MONITOR).font(theme::icons(18.0)).color(theme::ACCENT));
+            line.add_space(6.0);
+            let now = crate::config::now();
+            let mut note = fill("aggiunto {}", &[&theme::ago(now.saturating_sub(d.added))]);
+            if d.last > 0 {
+                note = format!(
+                    "{note}, {}",
+                    fill("ultimo accesso {}", &[&theme::ago(now.saturating_sub(d.last))])
+                );
+            }
+            let name = if d.name.trim().is_empty() { t("Dispositivo senza nome") } else { d.name.as_str() };
+            line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(t("Revoca")).on_hover_text(t("Dovrà di nuovo inserire la password")).clicked() {
+                    self.host.revoke(&d.id);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(egui::Label::new(RichText::new(name).size(15.0)).truncate());
+                        ui.label(muted(note).size(12.5));
+                    });
+                });
+            });
+        }
+        ui.add_space(4.0);
+        // Funziona solo con AstroDesk acceso: avvio con il sistema e chiusura nell'area di notifica
+        let tray = self.host.config.lock().unwrap().keep_in_tray || cfg!(target_os = "linux");
+        if self.autostart && tray {
+            ui.add(
+                egui::Label::new(
+                    muted(t(
+                        "AstroDesk parte con il sistema e chiudendo la finestra resta attivo in background: questi dispositivi possono collegarsi in qualunque momento.",
+                    ))
+                    .small(),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(t("Con AstroDesk chiuso questi dispositivi non possono collegarsi."))
+                        .color(theme::ACCENT),
+                );
+                if ui.button(t("Resta sempre attivo")).clicked() {
+                    self.keep_running();
+                }
+            });
+        }
+        #[cfg(windows)]
+        if !self.service_on {
+            ui.add(
+                egui::Label::new(
+                    muted(t(
+                        "Per collegarti anche prima dell'accesso a Windows attiva il servizio qui sotto.",
+                    ))
+                    .small(),
+                )
+                .wrap(),
+            );
+        }
     }
 }
