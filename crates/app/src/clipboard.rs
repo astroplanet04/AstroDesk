@@ -5,20 +5,31 @@
 //! momento rovinano la memoria: uno legge con `GlobalSize` un handle che l'altro ha appena fatto
 //! liberare scrivendo (visto con gdb dentro arboard/clipboard-win, STATUS_HEAP_CORRUPTION).
 
+//!
+//! Un solo `Clipboard` per tutto il processo, mai chiuso: su Linux (X11, Wayland) il testo copiato
+//! resta disponibile solo finché vive l'oggetto che l'ha scritto, se non c'è un gestore degli appunti.
+
 use std::sync::Mutex;
 
-static LOCK: Mutex<()> = Mutex::new(());
+static CLIP: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+/// Esegue `f` sugli appunti condivisi, creandoli al primo uso (o di nuovo se la creazione era fallita).
+fn with<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    let mut clip = CLIP.lock().unwrap_or_else(|e| e.into_inner());
+    if clip.is_none() {
+        *clip = arboard::Clipboard::new().ok();
+    }
+    f(clip.as_mut()?)
+}
 
 /// Testo negli appunti; None se non c'è testo o gli appunti non sono disponibili.
 pub fn get() -> Option<String> {
-    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    arboard::Clipboard::new().ok()?.get_text().ok()
+    with(|c| c.get_text().ok())
 }
 
 /// Mette il testo negli appunti. False se non è stato possibile.
 pub fn set(text: String) -> bool {
-    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok()
+    with(|c| c.set_text(text).ok()).is_some()
 }
 
 #[cfg(test)]

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1 - 2026-12-27
+
+### Fixed
+- Linux: text sent to the clipboard disappeared at once on systems without a clipboard manager (regression in 1.6.0)
+
 ## 1.6.0 - 2026-12-27
 
 ### Added
