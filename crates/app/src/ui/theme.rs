@@ -77,6 +77,10 @@ pub mod icon {
     #[cfg(not(windows))]
     pub const MONITOR: &str = "🖥";
     #[cfg(windows)]
+    pub const SEND: &str = "\u{E724}";
+    #[cfg(not(windows))]
+    pub const SEND: &str = "➡";
+    #[cfg(windows)]
     pub const SEARCH: &str = "\u{E721}";
     #[cfg(not(windows))]
     pub const SEARCH: &str = "🔍";

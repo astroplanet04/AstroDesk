@@ -80,7 +80,8 @@ impl eframe::App for Demo {
                 2 => "home",
                 4 => "settings",
                 8 => "session",
-                _ => "search",
+                10 => "search",
+                _ => "chat",
             };
             let raw: Vec<u8> = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
             let file = format!("{}/{name}.jpg", self.out);
@@ -99,8 +100,9 @@ impl eframe::App for Demo {
                 }
                 6 => self.app.show_files(),
                 9 => self.app.search_files("invoice"),
-                11 => std::process::exit(0),
-                2 | 4 | 8 | 10 => {
+                11 => self.app.show_chat(),
+                13 => std::process::exit(0),
+                2 | 4 | 8 | 10 | 12 => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()))
                 }
                 _ => {}

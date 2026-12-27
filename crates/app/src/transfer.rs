@@ -10,9 +10,9 @@ use std::sync::Mutex;
 const CHUNK: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 5000;
 /// Limiti di una ricerca: profondità, cartelle lette e durata.
-const SEARCH_DEPTH: usize = 32;
-const SEARCH_DIRS: usize = 500_000;
-const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(90);
+const SEARCH_DEPTH: usize = 64;
+const SEARCH_DIRS: usize = 5_000_000;
+const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(600);
 
 struct Incoming {
     file: File,
@@ -302,7 +302,7 @@ pub fn list_dir(path: &str) -> io::Result<Vec<Entry>> {
 pub fn search(root: &str, query: &str, going: &dyn Fn() -> bool, emit: &mut dyn FnMut(Vec<Hit>, bool)) {
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
-    let terms: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+    let terms: Vec<String> = fold(query).split_whitespace().map(String::from).collect();
     let starts = if root.is_empty() { roots() } else { vec![root.to_string()] };
     let mut queue: VecDeque<(PathBuf, usize)> = starts.into_iter().map(|r| (PathBuf::from(r), 0)).collect();
     let started = Instant::now();
@@ -323,7 +323,7 @@ pub fn search(root: &str, query: &str, going: &dyn Fn() -> bool, emit: &mut dyn 
             // metadati della voce stessa: un collegamento resta un collegamento
             let Ok(meta) = entry.metadata() else { continue };
             let is_dir = meta.is_dir();
-            if found < SEARCH_LIMIT && name_matches(&name.to_lowercase(), &terms) {
+            if found < SEARCH_LIMIT && name_matches(&fold(&name), &terms) {
                 let path = entry.path().to_string_lossy().into_owned();
                 batch.push(Hit { path, dir: is_dir, size: if is_dir { 0 } else { meta.len() } });
                 found += 1;
@@ -340,7 +340,24 @@ pub fn search(root: &str, query: &str, going: &dyn Fn() -> bool, emit: &mut dyn 
     emit(batch, true);
 }
 
-/// Tutte le parole nel nome (già in minuscolo); con `*` o `?` la parola descrive il nome intero.
+/// Minuscolo e senza accenti: «perché» si trova anche scrivendo «perche».
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'ö' | 'õ' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+/// Tutte le parole nel nome (già passato da `fold`); con `*` o `?` la parola descrive il nome intero.
 pub fn name_matches(name: &str, terms: &[String]) -> bool {
     terms.iter().all(|t| if t.contains(['*', '?']) { glob(name, t) } else { name.contains(t.as_str()) })
 }
@@ -368,25 +385,17 @@ fn glob(name: &str, pattern: &str) -> bool {
     p[j..].iter().all(|&c| c == '*')
 }
 
-/// Collegamento simbolico o, su Windows, giunzione: seguirli porterebbe a giri infiniti.
+/// Collegamento simbolico o giunzione: seguirli porterebbe a giri infiniti.
+/// Le cartelle di OneDrive sono anch'esse "reparse point", ma non puntano altrove: vanno visitate,
+/// e la libreria standard le distingue (conta solo il tag "name surrogate").
 fn is_link(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
     meta.file_type().is_symlink()
 }
 
-/// Cartelle di sistema enormi o inaccessibili, dove nessuno cerca i propri file.
+/// Cartelle che contengono solo copie illeggibili o inaccessibili.
 fn skip_dir(name: &str) -> bool {
     cfg!(windows)
-        && ["$Recycle.Bin", "System Volume Information", "WinSxS"]
-            .iter()
-            .any(|s| name.eq_ignore_ascii_case(s))
+        && ["$Recycle.Bin", "System Volume Information"].iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
 #[cfg(test)]
@@ -405,6 +414,8 @@ mod search_tests {
         );
         assert!(!name_matches("abc", &t("a*d")) && !name_matches("ab", &t("a?c")));
         assert!(glob("aaab", "*a*b") && !glob("", "?"));
+        assert!(name_matches(&fold("Perché NO.txt"), &t(&fold("PERCHE"))));
+        assert!(name_matches(&fold("citta"), &t(&fold("città"))));
     }
 
     #[test]
@@ -438,5 +449,27 @@ mod search_tests {
         search(&root.to_string_lossy(), "  ", &|| true, &mut |h, d| done = d && h.is_empty());
         assert!(done);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Una giunzione che punta alla cartella stessa non fa girare la ricerca all'infinito.
+    #[cfg(windows)]
+    #[test]
+    fn giunzioni_non_seguite() {
+        let root = std::env::temp_dir().join(format!("astrodesk-giunzione-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("dentro")).unwrap();
+        std::fs::write(root.join("dentro").join("cercami.txt"), b"").unwrap();
+        let link = root.join("dentro").join("giro");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&root)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "mklink /J non riuscito");
+        let mut hits = Vec::new();
+        search(&root.to_string_lossy(), "cercami", &|| true, &mut |h, _| hits.extend(h));
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(hits.len(), 1);
     }
 }

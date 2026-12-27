@@ -27,7 +27,7 @@
 | --- | --- |
 | 🔗 **Direct, with no server** | The PCs find each other on the public BitTorrent DHT and connect through their routers. Nothing to sign up for, nothing to host. A relay of your own is optional. |
 | 🔒 **Private by design** | SPAKE2 proves the password without ever sending it, then ChaCha20-Poly1305 encrypts everything. Not even a relay can read the session. |
-| 🎮 **Smooth on slow lines** | H.264 at up to 60 fps. The bitrate and resolution follow what the line really carries, so a DSL or FWA line gets a sharp, smaller picture instead of lag. Game mouse with raw relative movement. |
+| 🎮 **Smooth on slow lines** | H.264 at up to 60 fps, encoded on the graphics card on Windows. The bitrate and resolution follow what the line really carries, so a DSL or FWA line gets a sharp, smaller picture instead of lag. Game mouse with raw relative movement. |
 | 🟢 **Always-on access** | Choose **Always allow** once: that device can reconnect at any time without anyone accepting. AstroDesk starts with the system and waits in the background. |
 | 📁 **Files, with search** | Drag and drop both ways, browse the remote disks, and search every subfolder of the remote PC by name. |
 | 💻 **Every desktop, plus Android** | Any combination works: a Mac controlling a Windows PC, a phone controlling a Linux box. English and Italian interface. |
@@ -155,15 +155,16 @@ Only control PCs you own or have permission to access. The code has not had an i
 
 ## Limitations
 
-- Video is encoded on the CPU (OpenH264), not on the graphics card as in Parsec or Sunshine. 1080p at 60 fps needs a
-  recent 4-core processor; slower PCs get a lower resolution.
+- Video is encoded on the graphics card only on Windows. On macOS and Linux, and on Windows PCs without a hardware
+  H.264 encoder, it is encoded on the CPU (OpenH264): 1080p at 60 fps needs a recent 4-core processor, and slower PCs
+  get a lower resolution.
 - There is no iOS app: Apple only allows installing apps signed with a paid developer account.
 - The Android app can control other computers but cannot be controlled.
 - UAC prompts, the lock screen and Ctrl+Alt+Del need the Windows service; macOS and Linux have no equivalent.
 - Audio is captured only on Windows hosts. Linux hosts need an ALSA monitor input, macOS hosts are not supported.
 - The Windows key cannot be captured when controlling from macOS or Linux. Use the **Actions** menu instead.
 - With the Windows service on, files sent to the PC are saved in `C:\Users\Public\Downloads\AstroDesk`.
-- Remote search stops after 1,000 results or 90 seconds, and skips the Recycle Bin and other system folders.
+- Remote search stops after 10,000 results or 10 minutes, and skips the Recycle Bin and `System Volume Information`.
 
 ## Building from source
 

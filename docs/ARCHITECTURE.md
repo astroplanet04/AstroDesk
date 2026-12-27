@@ -120,10 +120,10 @@ altered, repeated or reordered packets are rejected.
   deletes incomplete files. Folders are sent as `FileInFolder` entries with a relative path; every part is checked
   (no `..`, no reserved names, at most 64 levels), symlinks are skipped and a folder holds at most 100,000 files.
 - **File search:** if the host's Hello lists `search1`, the viewer can send `Search { id, root, query }`. The host walks
-  the tree breadth first in a thread (closer results first), matching names without case: every word must appear, and
-  `*` and `?` work as wildcards. Results come back in batches as `Found { id, hits, done }` with full paths. Symlinks and
-  junctions are not followed; the search stops at 1,000 results, 500,000 folders, 32 levels or 90 seconds, and skips
-  `$Recycle.Bin`, `System Volume Information` and `WinSxS`. A new search, or one with an empty query, stops the previous
+  the tree breadth first in a thread (closer results first), matching names without case or accents: every word must
+  appear, and `*` and `?` work as wildcards. Results come back in batches as `Found { id, hits, done }` with full paths. Symlinks and
+  junctions are not followed (OneDrive folders, also reparse points, are); the search stops at 10,000 results,
+  5,000,000 folders, 64 levels or 10 minutes, and skips `$Recycle.Bin` and `System Volume Information`. A new search, or one with an empty query, stops the previous
   one. Typing in the box only filters the folder already listed, on the viewer.
 - **Permissions:** checked on the host for each message.
 
@@ -138,8 +138,12 @@ not a growing delay.
 `Map` (the GPU busy with a game) never holds up the encoder and the encoder never works on an old picture. As in
 Sunshine, the capture device raises its GPU thread priority and the process asks the kernel for the high GPU
 scheduling class (`D3DKMTSetProcessSchedulingPriorityClass`), so the game cannot starve the capture. Then conversion
-to I420 (in parallel, with bilinear downscaling when needed), OpenH264 with one slice
-per thread (up to 4, never more than half the cores, since the host may be running a game), send. The viewer decodes on
+to I420 (in parallel, with bilinear downscaling when needed), then encoding, then send. On Windows the encoder is the
+graphics card's (NVENC, AMF or Quick Sync through a Media Foundation hardware MFT, `video_mf.rs`): constrained baseline
+profile, no B-frames, CBR, low-latency mode, keyframes only on request, so the OpenH264 decoder on the other side reads
+it and every frame comes out at once. If there is no hardware encoder, or it stops answering (driver reset, session
+switch), the same session falls back to OpenH264 with a keyframe: one slice per thread (up to 4, never more than half
+the cores, since the host may be running a game). `ADSK_SOFT_ENCODER=1` forces OpenH264. The viewer decodes on
 its network thread, converts with SIMD straight into the texture format, and confirms the frame at once with
 `FrameAck`. The window shows only the newest frame when several arrive together, and keeps one frame queued towards
 the screen instead of two.
@@ -236,6 +240,7 @@ If it is newer than the running version and the user has not hidden that exact v
 | `app/src/viewer.rs` | Connecting, decoding, controlling side of a session |
 | `app/src/capture/` | Screen capture (DXGI, GDI, xcap), change detection, JPEG |
 | `app/src/video.rs` | H.264 encoder and decoder, I420 conversion and scaling |
+| `app/src/video_mf.rs` | Hardware H.264 encoder on Windows (Media Foundation) |
 | `app/src/flow.rs` | Flow control: frames in flight, bitrate and resolution |
 | `app/src/audio.rs` | Audio capture, ADPCM, playback |
 | `app/src/p2p.rs` | UDP hole punching and QUIC streams |

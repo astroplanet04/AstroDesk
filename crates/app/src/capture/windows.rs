@@ -145,13 +145,42 @@ pub(super) struct Cursor {
     pub h: i32,
 }
 
-/// None se il puntatore è nascosto.
+#[derive(Debug, PartialEq)]
+enum Pointer {
+    Real,
+    Arrow,
+    Nothing,
+}
+
+/// Cosa disegnare. Nascosto o soppresso (nessun mouse collegato, touch, un gioco che l'ha
+/// catturato): la freccia standard, ma solo se chi controlla usa il mouse normale (`fallback`);
+/// con il mouse da gioco (movimenti relativi) il puntatore nascosto è voluto.
+fn pointer_choice(showing: bool, no_handle: bool, fallback: bool) -> Pointer {
+    match (showing && !no_handle, fallback) {
+        (true, _) => Pointer::Real,
+        (false, true) => Pointer::Arrow,
+        (false, false) => Pointer::Nothing,
+    }
+}
+
+/// None se il puntatore è nascosto e non c'è da disegnare la freccia di riserva.
 pub(super) fn cursor(area: Area) -> Option<Cursor> {
     unsafe {
         let mut ci: CURSORINFO = std::mem::zeroed();
         ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-        if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 {
+        if GetCursorInfo(&mut ci) == 0 {
             return None;
+        }
+        let fallback = super::POINTER_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
+        match pointer_choice(ci.flags & CURSOR_SHOWING != 0, ci.hCursor.is_null(), fallback) {
+            Pointer::Real => {}
+            Pointer::Arrow => {
+                ci.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+                if ci.hCursor.is_null() {
+                    return None;
+                }
+            }
+            Pointer::Nothing => return None,
         }
         let mut icon: ICONINFO = std::mem::zeroed();
         if GetIconInfo(ci.hCursor, &mut icon) == 0 {
@@ -205,6 +234,34 @@ impl Drop for GdiGrabber {
     fn drop(&mut self) {
         unsafe {
             ReleaseDC(null_mut(), self.screen);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn puntatore_nascosto() {
+        assert_eq!(pointer_choice(true, false, false), Pointer::Real);
+        assert_eq!(pointer_choice(true, false, true), Pointer::Real);
+        // nascosto o senza immagine: freccia solo con il mouse normale
+        assert_eq!(pointer_choice(false, false, true), Pointer::Arrow);
+        assert_eq!(pointer_choice(true, true, true), Pointer::Arrow);
+        assert_eq!(pointer_choice(false, true, false), Pointer::Nothing);
+    }
+
+    /// La freccia di riserva si carica e ha una forma: è quella che si disegna sul PC remoto.
+    #[test]
+    fn freccia_di_riserva() {
+        unsafe {
+            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            assert!(!arrow.is_null());
+            let mut icon: ICONINFO = std::mem::zeroed();
+            assert!(GetIconInfo(arrow, &mut icon) != 0);
+            DeleteObject(icon.hbmMask);
+            DeleteObject(icon.hbmColor);
         }
     }
 }

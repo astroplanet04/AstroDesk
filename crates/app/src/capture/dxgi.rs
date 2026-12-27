@@ -194,7 +194,8 @@ impl DxgiGrabber {
 
     fn draw_cursor(&mut self) {
         // "Non visibile" vuol dire nascosto, su un altro schermo o già disegnato nell'immagine
-        if self.pointer == Some(false) {
+        if self.pointer == Some(false) && !super::POINTER_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         let Some(c) = cursor(self.area) else { return };

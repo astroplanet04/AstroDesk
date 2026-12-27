@@ -223,7 +223,7 @@ pub const TRUST_CAPS: &str = "trust1";
 /// L'host sa cercare i file (`Msg::Search`).
 pub const SEARCH_CAPS: &str = "search1";
 /// Risultati al massimo per una ricerca.
-pub const SEARCH_LIMIT: usize = 1000;
+pub const SEARCH_LIMIT: usize = 10_000;
 
 /// Chiave completa di un dispositivo fidato, da conservare come password.
 pub fn trust_token(id: &str, key: &str) -> String {

@@ -430,6 +430,8 @@ const TEXTS: &[(&str, &str)] = &[
     ),
     ("Nessun elemento con questo nome in questa cartella.", "Nothing with this name in this folder."),
     ("Ricerca in corso: {}", "Searching: {}"),
+    ("Cerca in tutti i dischi", "Search all drives"),
+    ("schermo fermo", "screen idle"),
     ("Nessun risultato", "No results"),
     ("Primi {} risultati", "First {} results"),
     ("1 risultato", "1 result"),

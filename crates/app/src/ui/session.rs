@@ -175,12 +175,18 @@ impl Remote {
 
     /// Cerca il testo del campo nella cartella aperta e in tutte le sue sottocartelle.
     fn start_search(&mut self) {
+        let root = self.files.path.clone();
+        self.search_in(root);
+    }
+
+    /// Cerca il testo del campo sotto `root` (vuoto = tutti i dischi).
+    fn search_in(&mut self, root: String) {
         let query = self.files.filter.trim().to_string();
         if query.is_empty() {
             return;
         }
         self.files.last_search = self.files.last_search.wrapping_add(1).max(1);
-        let (id, root) = (self.files.last_search, self.files.path.clone());
+        let id = self.files.last_search;
         self.session.send(Msg::Search { id, root: root.clone(), query: query.clone() });
         self.files.search = Some(Search { id, root, query, hits: Vec::new(), done: false });
     }
@@ -379,9 +385,11 @@ impl Remote {
                 }
                 let s = *self.session.stats.lock().unwrap();
                 let size = self.texture.as_ref().map(|t| format!("{}x{}   ", t.size()[0], t.size()[1]));
+                // Schermo remoto fermo: l'host non manda fotogrammi, «0 fps» sembrerebbe un guasto
+                let fps = if s.fps == 0 { t("schermo fermo").to_string() } else { format!("{} fps", s.fps) };
                 let text = format!(
-                    "{} fps   {:.1} Mbit/s   {}{} ms   {}",
-                    s.fps,
+                    "{}   {:.1} Mbit/s   {}{} ms   {}",
+                    fps,
                     s.kbit as f64 / 1000.0,
                     size.unwrap_or_default(),
                     s.ping_ms,
@@ -484,11 +492,14 @@ impl Remote {
     /// Contenuto della cartella, filtrato dal testo del campo di ricerca.
     fn folder_list(&mut self, ui: &mut egui::Ui, go: &mut Option<String>) {
         let terms: Vec<String> =
-            self.files.filter.to_lowercase().split_whitespace().map(String::from).collect();
+            crate::transfer::fold(&self.files.filter).split_whitespace().map(String::from).collect();
         let visible: Vec<usize> = (0..self.files.entries.len())
             .filter(|&i| {
                 terms.is_empty()
-                    || crate::transfer::name_matches(&self.files.entries[i].name.to_lowercase(), &terms)
+                    || crate::transfer::name_matches(
+                        &crate::transfer::fold(&self.files.entries[i].name),
+                        &terms,
+                    )
             })
             .collect();
         if visible.is_empty() && !terms.is_empty() && !self.files.loading {
@@ -512,7 +523,7 @@ impl Remote {
     /// Risultati della ricerca nelle sottocartelle. Ritorna la cartella da aprire, se cliccata.
     fn search_results(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let mut open = None;
-        let mut close = false;
+        let (mut close, mut everywhere) = (false, false);
         let s = self.files.search.as_ref()?;
         let count = s.hits.len();
         ui.horizontal(|ui| {
@@ -534,6 +545,10 @@ impl Remote {
         });
         let place = if s.root.is_empty() { t("tutti i dischi") } else { s.root.as_str() };
         ui.add(egui::Label::new(muted(fill("«{}» in {}", &[&s.query, &place])).size(12.0)).truncate());
+        // Finita in una cartella: allarga a tutto il PC con un clic
+        if s.done && !s.root.is_empty() {
+            everywhere = ui.link(t("Cerca in tutti i dischi")).clicked();
+        }
         ui.add_space(4.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 44.0, count, |ui, rows| {
@@ -551,6 +566,9 @@ impl Remote {
         });
         if close || open.is_some() {
             self.stop_search();
+        } else if everywhere {
+            self.files.filter = s.query.clone();
+            self.search_in(String::new());
         }
         open
     }
@@ -581,8 +599,10 @@ impl Remote {
             self.set_locked(&ctx, false);
         }
         if self.can_input {
-            if response.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::None); // si vede il cursore remoto
+            // Si vede il cursore disegnato dal PC remoto. Gli host prima della 1.6 non lo disegnano
+            // quando Windows lo nasconde (PC senza mouse, touch): con loro resta quello locale
+            if response.hovered() && self.supports_game() {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
             }
             if self.locked {
                 self.forward_relative(&ctx, rect);
@@ -848,6 +868,14 @@ impl App {
     }
 
     /// Cerca nelle sottocartelle remote (usato per le schermate del README).
+    /// Apre la chat della sessione (per le immagini della documentazione).
+    pub fn show_chat(&mut self) {
+        if let Some(r) = self.remote.as_mut() {
+            r.chat_open = true;
+            r.chat.push((false, "Ciao, vedi il mio schermo?".into()));
+        }
+    }
+
     pub fn search_files(&mut self, query: &str) {
         if let Some(r) = self.remote.as_mut() {
             r.files.filter = query.to_string();
@@ -876,13 +904,16 @@ impl App {
         }
         if r.chat_open {
             let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(12);
-            egui::SidePanel::right("chat").default_width(280.0).frame(frame).show(ctx, |ui| {
-                ui.label(RichText::new(t("Chat")).font(theme::semibold(16.0)));
-                if let Some(text) = super::chat::panel(ui, &r.chat, &mut r.chat_draft) {
-                    r.session.send(Msg::Chat(text.clone()));
-                    r.chat.push((true, text));
-                }
-            });
+            egui::SidePanel::right("chat").default_width(280.0).max_width(420.0).frame(frame).show(
+                ctx,
+                |ui| {
+                    ui.label(RichText::new(t("Chat")).font(theme::semibold(16.0)));
+                    if let Some(text) = super::chat::panel(ui, &r.chat, &mut r.chat_draft) {
+                        r.session.send(Msg::Chat(text.clone()));
+                        r.chat.push((true, text));
+                    }
+                },
+            );
         }
         if r.files.open {
             let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(16);

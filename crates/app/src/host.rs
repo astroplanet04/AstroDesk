@@ -705,6 +705,7 @@ fn run_session(host: &Host, writer: SecureWriter, mut reader: SecureReader) {
         search: AtomicU32::new(0),
     });
     *host.current.lock().unwrap() = Some(shared.clone());
+    capture::POINTER_FALLBACK.store(false, Ordering::Relaxed);
     shared.send(&Msg::Hello(my_hello()));
     let video = {
         let s = shared.clone();
@@ -781,6 +782,7 @@ fn run_session(host: &Host, writer: SecureWriter, mut reader: SecureReader) {
                 });
             }
             Msg::MouseMove { x, y } => {
+                capture::POINTER_FALLBACK.store(true, Ordering::Relaxed);
                 if let Some(a) = area() {
                     input.move_to(a, x, y);
                 }
@@ -791,7 +793,10 @@ fn run_session(host: &Host, writer: SecureWriter, mut reader: SecureReader) {
                     input.button(button, down);
                 }
             }
-            Msg::MouseRelative { dx, dy } => input.move_by(dx.into(), dy.into()),
+            Msg::MouseRelative { dx, dy } => {
+                capture::POINTER_FALLBACK.store(false, Ordering::Relaxed);
+                input.move_by(dx.into(), dy.into());
+            }
             Msg::Click { button, down } => input.button(button, down),
             Msg::Wheel { dx, dy } => input.wheel(dx, dy),
             Msg::Key { scan, extended, down } => input.key(scan, extended, down),
@@ -1157,6 +1162,11 @@ struct Video {
     count: u32,
     since: Option<Instant>,
     fps: f64,
+    /// Tempo "in movimento" del secondo in corso: le pause di schermo fermo non contano, sennò
+    /// dopo una pausa gli fps sembrano bassi, il codificatore dà troppi bit a ogni fotogramma e
+    /// su una linea lenta la raffica intasa la coda (meno fps, fotogrammi ancora più grossi…)
+    active: Duration,
+    last_sent: Option<Instant>,
     /// tempo di codifica sommato nel secondo in corso
     encode_time: Duration,
     /// Altezza massima che la CPU regge a 60 fps: scende se la codifica è troppo lenta
@@ -1218,8 +1228,14 @@ impl Video {
         let since = *self.since.get_or_insert(at);
         // Ogni secondo: fotogrammi al secondo e tempo medio di codifica
         let mut report = None;
+        let gap = self.last_sent.map_or(Duration::ZERO, |l| at.duration_since(l));
+        self.active += gap.min(Duration::from_millis(100));
         if at.duration_since(since) >= Duration::from_secs(1) {
-            self.fps = self.count as f64 / at.duration_since(since).as_secs_f64();
+            // Con troppo poco movimento la misura non è affidabile: resta quella di prima
+            if self.active >= Duration::from_millis(250) {
+                self.fps = self.count as f64 / self.active.as_secs_f64();
+            }
+            self.active = Duration::ZERO;
             let encode = self.encode_time / self.count.max(1);
             self.cpu_limit(encode, h.min(w));
             if std::env::var_os("ADSK_FLOW_DEBUG").is_some() {
@@ -1251,6 +1267,14 @@ impl Video {
         if self.source != (w, h) || self.encoder.as_ref().is_none_or(|e| e.output() != out) {
             self.source = (w, h);
             self.encoder = Encoder::scaled(w, h, out.0, out.1, kbps, 60);
+            // Con la scheda video la CPU resta al resto (giochi compresi): si sceglie se c'è
+            if let Some(e) = self.encoder.as_mut() {
+                if let Some(name) = e.prefer_hardware() {
+                    if std::env::var_os("ADSK_FLOW_DEBUG").is_some() {
+                        eprintln!("codifica con la scheda video: {name}");
+                    }
+                }
+            }
             if self.encoder.is_none() {
                 s.h264.store(false, Ordering::SeqCst);
                 return false;
@@ -1264,6 +1288,8 @@ impl Video {
         self.encode_time += t.elapsed();
         let (ow, oh) = e.output();
         self.count += 1;
+        // Dall'inizio di questo fotogramma: il tempo di codifica fa parte del ritmo
+        self.last_sent = Some(at);
         s.flow.0.lock().unwrap().on_sent(data.len(), Instant::now());
         s.send(&Msg::Video { width: ow as u32, height: oh as u32, key, data });
         true

@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.6.2 - 2026-12-28
+
+### Added
+- **Video encoded on the graphics card on Windows** (NVIDIA NVENC, AMD AMF, Intel Quick Sync through Media
+  Foundation). The CPU stays free for the rest, games included: on a test PC with a game open the frame rate went from
+  35-53 fps, with drops, to a steady 57 fps at 720p. Without a hardware encoder, or if it fails, the session continues
+  with OpenH264
+
+### Fixed
+- **Remote cursor:** when Windows hides the pointer on the controlled PC (no mouse attached, touch screen, or a game
+  that captured it) the host now draws an arrow at the position you control. With hosts older than 1.6 the local
+  cursor stays visible over the picture
+- **Chat panel** no longer grows on its own until it fills the window
+- **Frame rate:** pauses with a still screen no longer lower the measured frame rate, which gave every frame too many
+  bits after a pause and could choke a slow line. The toolbar shows "screen idle" instead of "0 fps"
+
+### Changed
+- **File search is more complete:** up to 10,000 results and 10 minutes, folders inside OneDrive are searched, accents
+  are ignored ("perche" finds "perché"), `WinSxS` is no longer skipped, and a "Search all drives" link widens a search
+  made in a folder
+
 ## 1.6.1 - 2026-12-27
 
 ### Fixed

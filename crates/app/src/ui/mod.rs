@@ -310,12 +310,15 @@ impl App {
         }
         let messages = self.host.chat.lock().unwrap().clone();
         let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(12);
-        egui::SidePanel::right("chat-host").default_width(280.0).frame(frame).show(ctx, |ui| {
-            ui.label(egui::RichText::new(t("Chat")).font(theme::semibold(16.0)));
-            if let Some(text) = chat::panel(ui, &messages, &mut self.host_chat_draft) {
-                self.host.send_chat(&text);
-            }
-        });
+        egui::SidePanel::right("chat-host").default_width(280.0).max_width(420.0).frame(frame).show(
+            ctx,
+            |ui| {
+                ui.label(egui::RichText::new(t("Chat")).font(theme::semibold(16.0)));
+                if let Some(text) = chat::panel(ui, &messages, &mut self.host_chat_draft) {
+                    self.host.send_chat(&text);
+                }
+            },
+        );
     }
 }
 

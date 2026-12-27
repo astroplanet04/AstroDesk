@@ -15,6 +15,11 @@ pub use other::*;
 #[cfg(windows)]
 pub use windows::*;
 
+/// Chi controlla sta usando il mouse normale (non quello da gioco). Se intanto Windows nasconde il
+/// puntatore (PC senza mouse collegato, schermo touch) la cattura disegna la freccia standard:
+/// senza, chi controlla non saprebbe dove si trova. In modalità gioco resta nascosto, come vuole il gioco.
+pub static POINTER_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Rettangolo di un monitor in coordinate del desktop (quelle usate dal mouse).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {

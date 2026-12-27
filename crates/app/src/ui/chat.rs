@@ -10,11 +10,15 @@ pub fn panel(ui: &mut egui::Ui, messages: &[(bool, String)], draft: &mut String)
     // Casella in basso, messaggi sopra
     egui::TopBottomPanel::bottom(ui.id().with("scrivi")).show_separator_line(false).show_inside(ui, |ui| {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let width = ui.available_width() - 44.0;
-            let field = theme::field(ui, draft, t("Scrivi un messaggio"), false, width);
+        // Da destra: prima il pulsante, poi il campo prende esattamente lo spazio che resta.
+        // Con una larghezza stimata il campo sforava di qualche pixel e il pannello si allargava
+        // a ogni fotogramma fino a riempire la finestra.
+        let row = egui::vec2(ui.available_width(), 38.0);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = theme::icon_button(ui, theme::icon::SEND, t("Invia")).clicked();
+            let field = theme::field(ui, draft, t("Scrivi un messaggio"), false, f32::INFINITY);
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("↵").on_hover_text("Invia").clicked() || enter) && !draft.trim().is_empty() {
+            if (button || enter) && !draft.trim().is_empty() {
                 send = Some(std::mem::take(draft).trim().to_string());
                 field.request_focus();
             }

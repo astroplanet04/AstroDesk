@@ -17,6 +17,10 @@ use rayon::prelude::*;
 use std::os::raw::{c_int, c_void};
 use std::time::{Duration, Instant};
 
+#[cfg(all(windows, feature = "desktop"))]
+#[path = "video_mf.rs"]
+mod mf;
+
 /// Keyframe di sicurezza: rari, perché su una linea lenta ognuno è un picco che si vede.
 /// Se il decoder perde il filo ne chiede uno lui.
 const KEY_EVERY: Duration = Duration::from_secs(120);
@@ -27,6 +31,10 @@ const MAX_SHORT: usize = 2160;
 /// Codifica fotogrammi BGRA tutti della stessa dimensione, anche ridotti a una risoluzione più bassa.
 pub struct Encoder {
     inner: Raw,
+    /// Encoder della scheda video, se scelto con [`Encoder::prefer_hardware`]: al primo errore
+    /// si torna a OpenH264 (`inner`) senza interrompere la sessione.
+    #[cfg(all(windows, feature = "desktop"))]
+    hw: Option<mf::HwEncoder>,
     planes: Planes,
     /// Dimensioni e larghezza riga (in pixel) del BGRA che arriva.
     src: (usize, usize, usize),
@@ -67,6 +75,8 @@ impl Encoder {
         let threads = default_threads(w, h);
         Some(Self {
             inner: Raw::new(w, h, kbps, fps as f32, threads)?,
+            #[cfg(all(windows, feature = "desktop"))]
+            hw: None,
             planes: Planes::new(w, h),
             src: (width & !1, height & !1, width),
             cols: steps(width & !1, w),
@@ -84,6 +94,27 @@ impl Encoder {
     /// Dimensioni del video codificato.
     pub fn output(&self) -> (usize, usize) {
         (self.planes.w, self.planes.h)
+    }
+
+    /// Usa la scheda video se ne ha una capace di H.264 (NVIDIA, AMD, Intel): la CPU resta
+    /// libera, utile soprattutto sul PC dove gira un gioco. Vale solo prima del primo fotogramma.
+    /// Ritorna il nome dell'encoder hardware scelto.
+    pub fn prefer_hardware(&mut self) -> Option<String> {
+        #[cfg(all(windows, feature = "desktop"))]
+        if self.last_key.is_none() {
+            self.hw = mf::HwEncoder::new(self.planes.w, self.planes.h, self.kbps, self.fps);
+            return self.hw.as_ref().map(|h| h.name.clone());
+        }
+        None
+    }
+
+    /// Nome dell'encoder hardware in uso, None con OpenH264.
+    pub fn hardware(&self) -> Option<&str> {
+        #[cfg(all(windows, feature = "desktop"))]
+        if let Some(h) = &self.hw {
+            return Some(&h.name);
+        }
+        None
     }
 
     /// Thread di OpenH264 (1 = nessun parallelismo). Vale solo prima del primo fotogramma.
@@ -105,8 +136,30 @@ impl Encoder {
             return None;
         }
         self.planes.fill(bgra, stride, (sw, sh), &self.cols, &self.rows);
+        let force = self.last_key.is_some_and(|t| force_key || t.elapsed() >= self.key_every);
+        #[cfg(all(windows, feature = "desktop"))]
+        if let Some(hw) = self.hw.as_mut() {
+            let p = &self.planes;
+            match hw.encode(&p.y, &p.u, &p.v, force || self.last_key.is_none(), self.started.elapsed()) {
+                Some((data, key)) => {
+                    if key {
+                        self.last_key = Some(Instant::now());
+                    }
+                    return Some((data, key));
+                }
+                None => {
+                    // Scheda video bloccata o persa (driver, sessione cambiata): si prosegue con
+                    // OpenH264, che parte da un keyframe e il decoder si riallinea
+                    self.hw = None;
+                    if let Some(raw) = Raw::new(p.w, p.h, self.kbps, self.fps_now, self.threads) {
+                        self.inner = raw;
+                    }
+                    self.last_key = None;
+                }
+            }
+        }
         // Il primo fotogramma è già un keyframe
-        if self.last_key.is_some_and(|t| force_key || t.elapsed() >= self.key_every) {
+        if force && self.last_key.is_some() {
             self.inner.force_key();
         }
         let (data, key) = self.inner.encode(&self.planes, self.started.elapsed().as_millis() as i64)?;
@@ -119,6 +172,10 @@ impl Encoder {
     /// Fotogrammi al secondo reali, per dividere bene il bitrate tra i fotogrammi: se ne arrivano
     /// 30 invece di 60, ognuno può pesare il doppio. Ignora le piccole oscillazioni.
     pub fn set_fps(&mut self, fps: f32) {
+        #[cfg(all(windows, feature = "desktop"))]
+        if self.hw.is_some() {
+            return;
+        }
         let mut fps = fps.round().clamp(10.0, self.fps as f32);
         if (fps - self.fps_now).abs() < 5.0 {
             return;
@@ -132,6 +189,13 @@ impl Encoder {
     pub fn set_bitrate(&mut self, kbps: u32) {
         if kbps == self.kbps {
             return;
+        }
+        #[cfg(all(windows, feature = "desktop"))]
+        if let Some(hw) = self.hw.as_mut() {
+            if hw.set_bitrate(kbps) {
+                self.kbps = kbps;
+                return;
+            }
         }
         // Il massimo non può mai stare sotto il bitrate: l'ordine dipende dal verso
         let steps = if kbps > self.kbps {
@@ -512,6 +576,36 @@ mod tests {
             let e = error(&src, w, &out);
             assert!(e < 5.0, "fotogramma {n}: errore medio {e}");
         }
+    }
+
+    /// Encoder della scheda video: ogni fotogramma esce subito, il decoder OpenH264 lo legge e
+    /// i keyframe arrivano quando chiesti. Senza encoder hardware (es. CI) non c'è niente da provare.
+    #[cfg(all(windows, feature = "desktop"))]
+    #[test]
+    fn scheda_video() {
+        let (w, h) = (1280, 720);
+        let mut enc = Encoder::scaled(w, h, w, h, 4000, 60).unwrap();
+        let Some(name) = enc.prefer_hardware() else {
+            eprintln!("nessun encoder hardware: prova saltata");
+            return;
+        };
+        let mut dec = Decoder::new().unwrap();
+        let mut spent = Duration::ZERO;
+        for n in 0..90 {
+            let src = frame(w, h, n);
+            let t = Instant::now();
+            let (data, key) = enc.encode(&src, n == 45).expect("codifica");
+            spent += t.elapsed();
+            assert_eq!(enc.hardware(), Some(name.as_str()), "tornato a OpenH264 al fotogramma {n}");
+            assert!(key == (n == 0 || n == 45), "{name}: keyframe {key} al fotogramma {n}");
+            let out = dec.decode(&data).unwrap_or_else(|| panic!("{name}: fotogramma {n} non decodificato"));
+            assert_eq!((out.0, out.1), (w, h));
+            if n % 15 == 0 {
+                let e = error(&src, w, &out);
+                assert!(e < 10.0, "{name}: errore medio {e} al fotogramma {n}");
+            }
+        }
+        eprintln!("{name}: {:.1} ms a fotogramma", spent.as_secs_f64() * 1000.0 / 90.0);
     }
 
     #[test]
